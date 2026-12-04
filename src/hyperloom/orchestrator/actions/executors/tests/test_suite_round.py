@@ -12,6 +12,7 @@ from pathlib import Path
 import pytest
 import yaml
 
+from hyperloom.common.session_files import PINNED_SERVER_ARGS_ENV, PINNED_UNSET_SERVER_ARGS_ENV
 from hyperloom.orchestrator.state.tests._session_base import freeze_base
 from hyperloom.orchestrator.actions.cancel_channel import CancelScope, use_cancel_scope
 from hyperloom.orchestrator.actions.executors.workload import _agentx_checkpoint
@@ -116,6 +117,24 @@ def test_a_client_only_session_runs_external_rounds_against_its_server(session, 
     (config,) = [call.config for call in rounds.calls]
     assert config.lifecycle.mode is LifecycleMode.EXTERNAL
     assert (config.server.host, config.server.port) == ("10.0.0.2", 30000)
+
+
+def test_the_pins_a_run_exports_reach_the_server_config_of_its_rounds(session, tmp_path, monkeypatch) -> None:
+    monkeypatch.setenv(PINNED_SERVER_ARGS_ENV, "--chunked-prefill-size 4096")
+    monkeypatch.setenv(PINNED_UNSET_SERVER_ARGS_ENV, "--max-running-requests --cuda-graph-max-bs")
+    rounds = _rounds()
+    monkeypatch.setattr(suite_rounds, "run_round", rounds.run_round)
+    point = _write_point(tmp_path / "slot" / "point.yaml", EXTRA_SGLANG_ARGS="--chunked-prefill-size 4096")
+
+    run_suite_round(
+        suite_route(session),
+        SuiteRound(point, point.parent, round_lifecycle(point.parent, LifecycleMode.OWN)),
+        on_poll=lambda: None,
+    )
+
+    (config,) = [call.config for call in rounds.calls]
+    assert config.server.pinned_args == ("--chunked-prefill-size", "4096")
+    assert config.server.pinned_unset == ("--max-running-requests", "--cuda-graph-max-bs")
 
 
 def test_a_lone_round_owns_its_server_and_a_cold_start_pair_shares_one_through_the_slot(tmp_path: Path) -> None:
