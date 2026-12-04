@@ -182,6 +182,7 @@ class OrchestrationPromptContext:
     agentx_grading: Mapping[str, Any] | None = None
     agentx_backend: str = ""
     operator_pinned_args: str = ""
+    operator_pinned_unset: str = ""
 
 
 def _build_orchestration_prompt(
@@ -212,6 +213,7 @@ def _build_orchestration_prompt(
             agentx_grading=context.agentx_grading,
             agentx_backend=context.agentx_backend,
             operator_pinned_args=context.operator_pinned_args,
+            operator_pinned_unset=context.operator_pinned_unset,
         ),
         cycle=PromptCycle(macro_cycle=int(macro_cycle), cycle_directive=cycle_directive, phase=phase),
         assets=PromptAssets(rules_fragment_path=_orchestration_rules_fragment_path()),
@@ -448,7 +450,7 @@ def _create_fresh_session(args: argparse.Namespace, *, framework: str) -> _Sessi
     session_lock = _acquire_session_lock_or_exit(session_dir)
     # The base settles an open TP and EP, which the bound AgentX workload YAML records.
     base = resolve_session_base(session_dir, args, framework=framework)
-    pinned_args = settle_pins(
+    pins = settle_pins(
         args.pin_server_args,
         PinSources(framework, str(args.server_args or "").strip(), base, args.operator_max_model_len),
     )
@@ -491,9 +493,7 @@ def _create_fresh_session(args: argparse.Namespace, *, framework: str) -> _Sessi
         args,
         session_id=manifest["session_id"],
         framework=framework,
-        settled=SettledLaunch(
-            compute_partition=compute_partition, gpu_power_settings=gpu_power, base=base, pinned_args=pinned_args
-        ),
+        settled=SettledLaunch(compute_partition=compute_partition, gpu_power_settings=gpu_power, base=base, pins=pins),
     )
     return _SessionStart(session_dir=session_dir, session_lock=session_lock, manifest=manifest)
 
@@ -697,6 +697,7 @@ def _install_system_prompts(
         agentx_grading=state.grading,
         agentx_backend=state.agentx_backend,
         operator_pinned_args=state.operator_pinned_args,
+        operator_pinned_unset=state.operator_pinned_unset,
     )
     prompts = {
         "orchestration": args.orch_prompt

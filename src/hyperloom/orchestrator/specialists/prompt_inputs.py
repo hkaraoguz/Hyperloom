@@ -51,6 +51,8 @@ class SpecialistPromptInputs:
     agentx_backend: str = ""
     # ``SharedState.operator_pinned_args``: the pinned server flags with values, as one argv string; "" => none.
     operator_pinned_args: str = ""
+    # ``SharedState.operator_pinned_unset``: the flags pinned unset, separated by spaces; "" => none.
+    operator_pinned_unset: str = ""
 
     # Gap statement
     gap_canonical_id: str = ""
