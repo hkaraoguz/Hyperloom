@@ -56,6 +56,7 @@ from hyperloom.inference_optimizer.session.session_paths import (
     RESOURCES_RELATIVE_PATH,
     SPECIALIST_RECORD_KIND,
 )
+from hyperloom_common.cgroup_cpu import own_cgroup_dir
 from hyperloom_common.fs_utils import (
     append_text_nofollow,
     create_nofollow,
@@ -348,12 +349,12 @@ def _close_stdin(session: _Session) -> None:
 
 @dataclass(frozen=True)
 class RunnerHost:
-    """The clocks, the process launcher and the cgroup tree a runner reads; every field is a test seam."""
+    """The clocks, the process launcher and how a runner finds its cgroup; every field is a test seam."""
 
     monotonic: Callable[[], float] = time.monotonic
     wall: Callable[[], float] = time.time
     popen: Callable[..., Any] = subprocess.Popen
-    cgroup_root: Path = Path("/sys/fs/cgroup")
+    cgroup_dir: Callable[[], Path | None] = own_cgroup_dir
     sleep: Callable[[float], Awaitable[None]] = asyncio.sleep
 
 
@@ -414,7 +415,7 @@ class LocalAgentRunner:
         self._monotonic = host.monotonic
         self._wall = host.wall
         self._popen = host.popen
-        self._cgroup_root = host.cgroup_root
+        self._cgroup = host.cgroup_dir()
         self._version_probe = version_probe
         self._dispatcher = SpecialistSubprocessDispatcher(
             SpecialistSubprocessConfig(
@@ -499,7 +500,7 @@ class LocalAgentRunner:
             deadline=Deadline.after(spec.deadline_unix - started_unix, now=started_mono),
             config_claim=claim,
             concurrent_at_start=0,
-            oom_kill_at_start=read_container_cgroup(self._cgroup_root).oom_kill,
+            oom_kill_at_start=read_container_cgroup(self._cgroup).oom_kill,
             reap_mark=spawned.reap_mark,
             prepared=spawned.prepared,
             version=spawned.version,
@@ -799,7 +800,7 @@ class LocalAgentRunner:
     def _ended_by(self, session: _Session) -> str:
         outcome = session.outcome
         code = outcome.get("exit_code")
-        now_oom = read_container_cgroup(self._cgroup_root).oom_kill
+        now_oom = read_container_cgroup(self._cgroup).oom_kill
         oom_delta = (
             now_oom - session.oom_kill_at_start if now_oom is not None and session.oom_kill_at_start is not None else 0
         )
@@ -841,7 +842,7 @@ class LocalAgentRunner:
     def _container_record(self) -> dict[str, Any]:
         return {
             "kind": CONTAINER_RECORD_KIND,
-            **asdict(read_container_cgroup(self._cgroup_root)),
+            **asdict(read_container_cgroup(self._cgroup)),
             "max_concurrent_specialists": self._max_concurrent,
             "ts_unix": self._wall(),
         }
