@@ -5,7 +5,7 @@
 
 from __future__ import annotations
 
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 
 import pytest
 
@@ -14,6 +14,7 @@ from hyperloom_common.cgroup_cpu import (
     CpuFact,
     Unmeasured,
     binding_cpu,
+    cgroup_v2_path,
     own_cgroup_dir,
     throttled_pct,
 )
@@ -81,6 +82,13 @@ def test_without_a_visible_v2_cgroup_every_fact_is_unmeasured(tmp_path: Path, pr
     binding = binding_cpu(proc, mount)
     assert binding.limit == CpuFact.unmeasured(Unmeasured.NO_CGROUP_V2)
     assert throttled_pct(binding.counts(), binding.counts()) == CpuFact.unmeasured(Unmeasured.NO_CGROUP_V2)
+
+
+def test_the_v2_path_is_the_0_line_relative_to_the_mount() -> None:
+    assert cgroup_v2_path("12:memory:/old\n0::/a/b\n") == PurePosixPath("a/b")
+    assert cgroup_v2_path("0::/\n") == PurePosixPath(".")
+    assert cgroup_v2_path("12:memory:/old\n") is None
+    assert cgroup_v2_path("0::/a/../../b\n") is None
 
 
 def test_a_hybrid_host_whose_mount_is_no_v2_cgroup_has_none(tmp_path: Path) -> None:

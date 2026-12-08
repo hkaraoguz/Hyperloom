@@ -13,7 +13,7 @@ from __future__ import annotations
 from collections.abc import Iterator
 from dataclasses import dataclass
 from enum import Enum
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 
 __all__ = [
     "CfsCounts",
@@ -22,6 +22,7 @@ __all__ = [
     "CpuFactState",
     "Unmeasured",
     "binding_cpu",
+    "cgroup_v2_path",
     "own_cgroup_dir",
     "parse_cpu_max",
     "throttled_pct",
@@ -79,6 +80,17 @@ class CpuFact:
         return cls(CpuFactState.UNMEASURED, reason=reason)
 
 
+def cgroup_v2_path(proc_cgroup_text: str) -> PurePosixPath | None:
+    """The cgroup v2 path of a ``/proc/<pid>/cgroup`` text, relative to the cgroup mount: its ``0::/path`` line's path
+    without the leading ``/``, so ``0::/`` is ``.``. ``None`` without such a line, and for a path with a ``..``, as a
+    cgroup outside the reader's cgroup namespace reads."""
+    line = next((line for line in proc_cgroup_text.splitlines() if line.startswith("0::")), None)
+    if line is None:
+        return None
+    path = PurePosixPath(line[len("0::") :].lstrip("/"))
+    return None if ".." in path.parts else path
+
+
 def own_cgroup_dir(proc_cgroup: Path = PROC_SELF_CGROUP, mount: Path = CGROUP_MOUNT) -> Path | None:
     """This process's cgroup v2 directory below ``mount``, from its ``0::/path`` line in ``proc_cgroup``.
 
@@ -86,13 +98,13 @@ def own_cgroup_dir(proc_cgroup: Path = PROC_SELF_CGROUP, mount: Path = CGROUP_MO
     leaves ``mount``, as a cgroup outside this process's cgroup namespace reads.
     """
     try:
-        lines = proc_cgroup.read_text(encoding=_UTF8).splitlines()
+        text = proc_cgroup.read_text(encoding=_UTF8)
     except OSError:
         return None
-    relative = next((line[len("0::") :] for line in lines if line.startswith("0::")), None)
-    if relative is None or ".." in Path(relative).parts:
+    relative = cgroup_v2_path(text)
+    if relative is None:
         return None
-    own = mount / relative.lstrip("/")
+    own = mount / relative
     return own if (mount / _CONTROLLERS).is_file() and (own / _CONTROLLERS).is_file() else None
 
 
