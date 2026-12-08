@@ -214,6 +214,7 @@ _AdvisoryRow = tuple[str | None, Callable[["ConversationCollaborator"], str]]
 #: The orchestration advisories that hold for the session, so they ride in the cached context. Row order is the
 #: order the model reads the sections in, so it is content; the per-tick blocks follow them, in the turn.
 _ADVISORY_BLOCKS: tuple[_AdvisoryRow, ...] = (
+    ("=== Host CPU (container, session baseline) ===", lambda c: c.shared_state.to_host_cpu_summary()),
     ("=== Warm start (Recipe KB T0) ===", lambda c: c.shared_state.to_warm_start_summary()),
     ("=== Current gaps ===", lambda c: c.shared_state.to_gaps_summary()),
     (None, lambda c: c._specialist_findings_block()),

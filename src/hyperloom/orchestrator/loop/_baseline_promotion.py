@@ -10,6 +10,7 @@ import sqlite3
 from pathlib import Path
 from typing import Any, Mapping
 
+from hyperloom_common.cgroup_cpu import CpuFactState
 from hyperloom_common.coerce import optional_positive_float, to_float
 from hyperloom_common.env import is_truthy
 from hyperloom.common.benchmark_config import BenchmarkPointError, read_benchmark_point
@@ -18,8 +19,10 @@ from hyperloom.common.perf_metric import constraint_fields, graded_axes_of, stam
 from hyperloom.inference_optimizer.breakdown.recorder import enablement_event
 from hyperloom.inference_optimizer.framework_registry import server_args_env_name
 from hyperloom.inference_optimizer.session.optimization_journal import Verdict
+from inference_suite.contracts import CpuSummary
 import yaml
 
+from ..actions.executors.benchmark_result import HOST_CPU_KEY
 from ..actions.executors._accuracy_gate import (
     ACCURACY_DEFINITION_DIGEST_KEY,
     BASELINE_EVAL_EVIDENCE_KEY,
@@ -30,10 +33,24 @@ from ..actions.executors._accuracy_gate import (
 )
 from ..state.round_store import FAILED
 from ._promote_outcome import _PromoteOutcome
-from ..state.shared_state import BaselineAttempt
+from ..state.shared_state import BaselineAttempt, SharedState
 from ..state.task_registry import Task
 
 log = logging.getLogger(__name__)
+
+
+def _freeze_host_cpu(state: SharedState, result: Mapping[str, Any]) -> None:
+    """Hold a baseline's host CPU facts only when all three are measured; the first held stays, so the prompts that
+    carry them change once per session.
+
+    A measured throttled share needs a quota (a measured limit) and a non-external round (a measured visible count),
+    so a held summary has no unlimited or unmeasured fact, and an unlimited host holds nothing."""
+    document = result.get(HOST_CPU_KEY)
+    if state.host_cpu is not None or document is None:
+        return
+    cpu = CpuSummary.from_document(document)
+    if all(fact.state is CpuFactState.MEASURED for fact in (cpu.cpus_visible, cpu.cpu_limit, cpu.throttled_pct)):
+        state.host_cpu = cpu
 
 
 # task.params fields fingerprinted by the self-loop guard.
@@ -352,6 +369,7 @@ class BaselinePromotionMixin:
             parsed = _parse_baseline_workload_extra(materialized)
             if parsed:
                 state.baseline_workload_extra = parsed
+        _freeze_host_cpu(state, result)
         corpus_shape = result.get("agentx_corpus_shape")
         if corpus_shape:
             state.agentx_corpus_shape = dict(corpus_shape)

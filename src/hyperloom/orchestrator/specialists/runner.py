@@ -201,6 +201,7 @@ def _workload_prompt_fields(params: dict[str, Any]) -> dict[str, Any]:
         "gpu_type": _param(params, "gpu_type", str),
         "tp": _param(params, "tp", int),
         "arch_notes": _param(params, "arch_notes", str),
+        "host_cpu_notes": _param(params, "host_cpu_notes", str),
         "target_gap_notes": _param(params, "target_gap_notes", str),
         "already_proven": _param_dicts(params, "already_proven"),
         "recipe_sites": _param_texts(params, "recipe_sites"),

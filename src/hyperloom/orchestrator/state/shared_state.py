@@ -36,6 +36,7 @@ from hyperloom_common.timeutil import now_iso
 from hyperloom_common.jsonio import read_json_strict
 from hyperloom.inference_optimizer.grading import resolved_grading
 from hyperloom.inference_optimizer.grid_server_args import strip_benchmark_harness_flags
+from inference_suite.contracts import CpuSummary
 
 from ._shared_state.budget import _BudgetStateMixin
 from ._shared_state.enablement_round import EnablementRound
@@ -260,6 +261,8 @@ class SharedState(
     model_class: str = ""
     # Advisory architecture profile; prompt-context only, no deterministic gating (those stay on ``model_class``).
     model_arch: dict = field(default_factory=dict)
+    # The host CPU facts of the first baseline whose CFS throttling measured; set once, so a re-baseline keeps them.
+    host_cpu: CpuSummary | None = None
     # Advisory: True when knowingly running a multimodal checkpoint on the text-only path (--allow-mm-text-fallback).
     degraded_mode: bool = False
     # Structured degraded-mode / model-compat warnings (e.g. multimodal text fallback).
@@ -688,6 +691,8 @@ class SharedState(
             existing=filtered.get("explore_search"),
         )
 
+        if isinstance(filtered.get("host_cpu"), dict):
+            filtered["host_cpu"] = CpuSummary.from_document(filtered["host_cpu"])
         if isinstance(filtered.get("enablement"), dict):
             filtered["enablement"] = EnablementRound.from_dict(filtered["enablement"])
 

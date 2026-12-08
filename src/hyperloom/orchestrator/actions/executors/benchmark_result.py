@@ -24,6 +24,9 @@ from ._round_folder import RoundFolder
 
 log = logging.getLogger(__name__)
 
+#: The measurement key carrying the round report's ``cpu`` section as its document.
+HOST_CPU_KEY = "host_cpu"
+
 
 # Multi-node GPU metrics: the GPU pods run a rocm-smi sampler (see launch_infera_node.py) streaming per-card samples
 # to ``$HYPERLOOM_MN_SERVER_LOG_DIR/gpu_metrics_<host>.csv`` on shared storage.
@@ -155,13 +158,15 @@ def _round_gpu_power(report: Report) -> dict[str, Any]:
 
 def extract_benchmark_measurement(run_dir: Path) -> dict[str, Any]:
     """The normalized measurement of the inference_suite round in ``run_dir``, with the measured-window power its
-    report's ``power`` section holds.
+    report's ``power`` section holds and, under ``host_cpu``, its ``cpu`` section.
 
     Raises ``OSError``, ``ValueError`` for a report or launch off contract (:meth:`RoundFolder.read`).
     """
     folder = RoundFolder.read(run_dir)
     measurement = folder.measurement()
     measurement.update(_round_gpu_power(folder.report))
+    if folder.report.cpu is not None:
+        measurement[HOST_CPU_KEY] = folder.report.cpu.to_document()
     if folder.report.agentx is not None:
         _add_agentx_timeline_fields(measurement, run_dir)
     return measurement

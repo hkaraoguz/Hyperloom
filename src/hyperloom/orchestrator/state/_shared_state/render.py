@@ -9,6 +9,7 @@ from collections.abc import Collection
 from datetime import datetime
 from typing import Any, NamedTuple
 
+from hyperloom_common.cgroup_cpu import CpuFact
 from hyperloom_common.coerce import to_float
 from hyperloom.common.prompt_safety import flatten_for_prompt as _flatten_for_prompt
 from hyperloom.inference_optimizer.breakdown.recorder.kernel_records import GEAK_DROPPED_STATUSES
@@ -17,6 +18,8 @@ from hyperloom.inference_optimizer.session.geak_rebench_verdict import (
     REBENCH_FAILED_STATUSES,
     REBENCH_UNMEASURED_GIVEN_UP,
 )
+from inference_suite.contracts import CpuSummary
+
 from . import gap_rows, variant_line, warm_start
 
 # Failure rows rendered into the prompt, and per-row excerpt budget.
@@ -56,6 +59,29 @@ def render_model_arch_compact(arch: dict | None) -> str:
     if notes:
         parts.append(f"notes={notes}")
     return "; ".join(parts)
+
+
+def _measured_cpu_value(name: str, fact: CpuFact) -> float:
+    if fact.value is None:
+        raise ValueError(
+            f"host CPU fact {name} is {fact.state.value} (reason {fact.reason!r}); only measured facts render"
+        )
+    return fact.value
+
+
+def render_host_cpu(cpu: CpuSummary) -> str:
+    """The measured host CPU facts as the prompts carry them: one ``name=value  (meaning)`` line each."""
+    visible = _measured_cpu_value("cpus_visible", cpu.cpus_visible)
+    limit = _measured_cpu_value("cpu_limit", cpu.cpu_limit)
+    throttled = _measured_cpu_value("throttled_pct", cpu.throttled_pct)
+    return "\n".join(
+        (
+            f"cpus_visible={visible:g}  (CPUs the server can run on)",
+            f"container_cpu_limit={limit:g}  (cgroup cpu.max quota/period)",
+            f"cpu_throttled_pct={throttled:.0f}  (share of CFS periods the container was throttled in the baseline"
+            " round's measured window)",
+        )
+    )
 
 
 # Numeric fields a ``trace_health_warnings[]`` entry may carry, as ``(key, label, suffix)`` in render order.
@@ -333,6 +359,10 @@ class _RenderMixin:
             out = out[:_WARM_START_MAX_LINES]
             out.append(f"  · (truncated to {_WARM_START_MAX_LINES} lines)")
         return "\n".join(out)
+
+    def to_host_cpu_summary(self) -> str:
+        """The session baseline's host CPU facts for the prompts; empty until a baseline measured its throttling."""
+        return "" if self.host_cpu is None else render_host_cpu(self.host_cpu)
 
     def to_gaps_summary(self, *, max_attempts: int = 0) -> str:
         """Render :attr:`gaps` for prompt injection; empty when no gaps. Capped at the newest ``_GAPS_MAX_ENTRIES`` rows."""
