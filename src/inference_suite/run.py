@@ -9,7 +9,8 @@ It then acquires the server, runs the load and the eval on it, and releases it; 
 builds the replay's dataset while it boots. The power recorder samples the node for
 the whole round and bounds each phase by the instant its mark carries; once the round ends, ``power.json`` is written
 with the load's token counts and the report carries its summary. The KV sampler scrapes the ready server and tags each
-reading with its phase. An AgentX profile round opens the server's capture window on the replay's phase clock, a fixed
+reading with its phase. The CPU window reads the cgroup CPU limit binding the round and its throttling at the
+measured window's two ends. An AgentX profile round opens the server's capture window on the replay's phase clock, a fixed
 profile round around its measured pass. A scriptable round runs its base's script in place of a server and a load, and
 a scriptable profile round captures the script's whole run. Every child is reaped and every artifact written before :func:`run_round`
 returns, so the run_dir does not change after it; ``report.json`` is written last.
@@ -34,6 +35,7 @@ from pathlib import Path
 import yaml
 
 from hyperloom_common.amd_smi import AmdSmiError
+from hyperloom_common.cgroup_cpu import CfsCounts, CpuBinding, CpuFact, Unmeasured, binding_cpu, throttled_pct
 from hyperloom_common.gpu_telemetry import (
     GpuPhase,
     PowerRecorder,
@@ -51,6 +53,7 @@ from inference_suite.contracts.launch import ClientInvocation, Launch, VersionCh
 from inference_suite.contracts.layout import POWER, RunLayout
 from inference_suite.contracts.report import (
     AgentxResult,
+    CpuSummary,
     EvalResult,
     ExitCodes,
     FailedStep,
@@ -124,6 +127,7 @@ _GPU_PHASES: Mapping[Phase, GpuPhase] = {
 }
 _CLIENT_PROCESS_PHASES = (Phase.MEASURED, Phase.FINISHED)
 _COUNTED_LOADS = (WorkloadKind.FIXED.value, WorkloadKind.AGENTX.value, WorkloadKind.MLPERF.value)
+_CLOCK_DIGITS = 3
 _UTF8 = "utf-8"
 
 
@@ -288,6 +292,61 @@ class _Prepared:
     admin_key: str | None
 
 
+_MARK_MISSING = CpuFact.unmeasured(Unmeasured.MARK_MISSING)
+_EXTERNAL_SERVER = CpuFact.unmeasured(Unmeasured.EXTERNAL_SERVER)
+
+
+@dataclass(frozen=True)
+class _CpuRead:
+    """The binding cgroup's CFS counters, or why there are none, and the monotonic instant they were read."""
+
+    counts: CfsCounts | CpuFact
+    mono: float
+
+    @classmethod
+    def now(cls, binding: CpuBinding) -> _CpuRead:
+        return cls(binding.counts(), time.monotonic())
+
+
+class _CpuWindow:
+    """The report's ``cpu`` section: the cgroup v2 CPU limit binding the round's processes, read when the measured
+    window opens, and the share of CFS periods it throttled them in until the window closes.
+
+    Each end is read at its own instant, not the one its mark carries: an AgentX round back-dates its marks to aiperf's
+    stamps. The reads run inside the phase mark, and none raises for what the host lacks. An external round's server
+    runs elsewhere, so nothing read here is its CPU.
+    """
+
+    def __init__(self, config: SuiteConfig) -> None:
+        self._external = config.lifecycle.mode is LifecycleMode.EXTERNAL
+        self._pinned = len(config.server.cpus)
+        self._binding = CpuBinding(_EXTERNAL_SERVER, None)
+        self._visible = _EXTERNAL_SERVER
+        self._opened: _CpuRead | None = None
+        self._closed: _CpuRead | None = None
+
+    def hear(self, phase: Phase, mono: float) -> None:
+        if phase is Phase.MEASURED and not self._external:
+            self._binding = binding_cpu()
+            self._visible = CpuFact.measured(self._pinned or len(os.sched_getaffinity(0)))
+        if phase is Phase.MEASURED:
+            self._opened = _CpuRead.now(self._binding)
+        elif phase is Phase.FINISHED and self._opened is not None:
+            self._closed = _CpuRead.now(self._binding)
+
+    def summary(self) -> CpuSummary | None:
+        """The section; ``None`` for a round whose measured window never opened."""
+        if self._opened is None:
+            return None
+        if self._closed is None:
+            return CpuSummary(
+                self._visible, self._binding.limit, throttled_pct(self._opened.counts, _MARK_MISSING), None
+            )
+        throttled = throttled_pct(self._opened.counts, self._closed.counts)
+        window = None if throttled.value is None else round(self._closed.mono - self._opened.mono, _CLOCK_DIGITS)
+        return CpuSummary(self._visible, self._binding.limit, throttled, window)
+
+
 class _KvSampler:
     """Scrapes the server's ``/metrics`` into ``kv_metrics.json`` from the ready server until its load and eval end.
 
@@ -338,7 +397,10 @@ class _Round:
         self.layout = layout
         self.kv = _KvSampler(server_url(config.server), layout)
         self.gpu = gpu
-        listeners = (self.kv.hear,) if gpu is None else (self.kv.hear, _gpu_listener(gpu, config.workload))
+        self.cpu = _CpuWindow(config)
+        listeners: list[PhaseListener] = [self.kv.hear, self.cpu.hear]
+        if gpu is not None:
+            listeners.append(_gpu_listener(gpu, config.workload))
         self.clock = PhaseClock(listeners)
         self.cancel = cancel
         self.started_unix = time.time()
@@ -638,8 +700,8 @@ class _Round:
         return Report(
             run_status=RunStatus.of(None if stop is None else stop.step, self.load_measured),
             workload_kind=config.workload,
-            started_unix=round(self.started_unix, 3),
-            ended_unix=round(time.time(), 3),
+            started_unix=round(self.started_unix, _CLOCK_DIGITS),
+            ended_unix=round(time.time(), _CLOCK_DIGITS),
             codes=self.codes,
             failed_step=None if stop is None else stop.step,
             failure_detail=None if stop is None else stop.detail,
@@ -650,6 +712,7 @@ class _Round:
             server=self.server,
             gpu_monitor=power.gpu_monitor,
             power=power.power,
+            cpu=self.cpu.summary(),
             **self.sections,  # type: ignore[arg-type]
         )
 

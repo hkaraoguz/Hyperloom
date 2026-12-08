@@ -1,7 +1,7 @@
 # SPDX-FileCopyrightText: 2026 Advanced Micro Devices, Inc.
 # SPDX-License-Identifier: MIT
 
-"""``report.json`` (``inference-suite-report/3``): what one round measured, or the one step it failed at.
+"""``report.json`` (``inference-suite-report/4``): what one round measured, or the one step it failed at.
 
 Every key table here is fixed: a metric nobody measured is written ``null``, never 0, and a reader never meets a
 key it was not told about. ``gpu_monitor`` blocks use the names Hyperloom's ``gpu_metrics_from_report`` reads, so
@@ -16,11 +16,12 @@ from collections.abc import Mapping
 from dataclasses import dataclass, field
 from enum import Enum
 
+from hyperloom_common.cgroup_cpu import CpuFact, CpuFactState, Unmeasured
 from hyperloom_common.contract_fields import ContractFields, field_names
 from inference_suite.contracts.base_launch import DIGEST_PREFIX
 from inference_suite.contracts.config import ConfigError, EvalProbe, WorkloadKind
 
-REPORT_SCHEMA = "inference-suite-report/3"
+REPORT_SCHEMA = "inference-suite-report/4"
 AGENTX_ERROR_RATE_DEFINITION = "inferencex-agentx/1"
 
 _DIGEST = re.compile(re.escape(DIGEST_PREFIX) + r"[0-9a-f]{64}")
@@ -371,6 +372,88 @@ def _throttle_max(document: Mapping[str, object], gpus: object) -> float | None:
     listed = gpus if isinstance(gpus, (list, tuple)) else ()
     shares = [_section(_section(cards, str(gpu)), "throttle").get("ppt") for gpu in listed]
     return max((share for share in shares if isinstance(share, (int, float))), default=None)
+
+
+_CPU_FACT_KEYS = ("state", "value", "reason")
+CPU_SUMMARY_KEYS = ("cpus_visible", "cpu_limit", "throttled_pct", "window_sec")
+_MAX_PCT = 100.0
+_CPUS_VISIBLE = "the visible CPU count"
+
+
+def _cpu_fact_document(fact: CpuFact) -> dict[str, object]:
+    return {
+        "state": fact.state.value,
+        "value": fact.value,
+        "reason": None if fact.reason is None else fact.reason.value,
+    }
+
+
+def _cpu_fact(document: object, what: str) -> CpuFact:
+    fields = _complete(document, _CPU_FACT_KEYS, what)
+    state = _FIELDS.enum(CpuFactState, fields["state"], f"{what}'s state")
+    value = fields["value"]
+    if value is not None:
+        _FIELDS.number(value, f"{what}'s value")
+    reason = None if fields["reason"] is None else _FIELDS.enum(Unmeasured, fields["reason"], f"{what}'s reason")
+    try:
+        return CpuFact(state, value, reason)
+    except ValueError as exc:
+        raise ReportError(f"{what}: {exc}") from exc
+
+
+def _never_unlimited(fact: CpuFact, what: str) -> None:
+    if fact.state is CpuFactState.UNLIMITED:
+        raise ReportError(f"{what} is measured or unmeasured, never unlimited")
+
+
+@dataclass(frozen=True)
+class CpuSummary:
+    """The host CPU the round's load ran with, from the cgroup v2 limit that binds the round's processes.
+
+    ``cpus_visible`` is how many CPUs the server can run on; ``cpu_limit`` the binding ``cpu.max`` quota in CPUs;
+    ``throttled_pct`` the share of CFS periods that cgroup was throttled in, read at the measured window's two ends,
+    ``window_sec`` apart. A fact this host cannot read is unmeasured with its reason, never 0.
+    """
+
+    cpus_visible: CpuFact
+    cpu_limit: CpuFact
+    throttled_pct: CpuFact
+    window_sec: float | None
+
+    def __post_init__(self) -> None:
+        for name in ("cpus_visible", "cpu_limit", "throttled_pct"):
+            if not isinstance(getattr(self, name), CpuFact):
+                raise ReportError(f"the cpu {name} must be a CpuFact, got {getattr(self, name)!r}")
+        _never_unlimited(self.cpus_visible, _CPUS_VISIBLE)
+        _never_unlimited(self.throttled_pct, "the throttled share")
+        if self.cpus_visible.value is not None:
+            _FIELDS.integer(self.cpus_visible.value, _CPUS_VISIBLE, minimum=1)
+        if self.cpu_limit.value is not None and self.cpu_limit.value <= 0:
+            raise ReportError(f"the CPU limit must be above 0, got {self.cpu_limit.value!r}")
+        pct = self.throttled_pct.value
+        if pct is not None and not 0 <= pct <= _MAX_PCT:
+            raise ReportError(f"the throttled share is a percentage from 0 to 100, got {pct!r}")
+        if (self.window_sec is None) != (pct is None):
+            raise ReportError(f"the cpu window {self.window_sec!r} is set exactly when the throttled share is measured")
+        _FIELDS.optional_number(self.window_sec, "the cpu window")
+
+    def to_document(self) -> dict[str, object]:
+        return {
+            "cpus_visible": _cpu_fact_document(self.cpus_visible),
+            "cpu_limit": _cpu_fact_document(self.cpu_limit),
+            "throttled_pct": _cpu_fact_document(self.throttled_pct),
+            "window_sec": self.window_sec,
+        }
+
+    @classmethod
+    def from_document(cls, document: object) -> CpuSummary:
+        fields = _complete(document, CPU_SUMMARY_KEYS, "the cpu section")
+        return cls(
+            cpus_visible=_cpu_fact(fields["cpus_visible"], _CPUS_VISIBLE),
+            cpu_limit=_cpu_fact(fields["cpu_limit"], "the CPU limit"),
+            throttled_pct=_cpu_fact(fields["throttled_pct"], "the throttled share"),
+            window_sec=fields["window_sec"],
+        )
 
 
 #: The fixed workload's metrics, named as Hyperloom's benchmark result normalises them.
@@ -848,6 +931,7 @@ REPORT_KEYS = (
     "server",
     "gpu_monitor",
     "power",
+    "cpu",
     "fixed",
     "agentx",
     "scriptable",
@@ -862,6 +946,7 @@ _WORKLOAD_SECTIONS = {
     WorkloadKind.MLPERF: "mlperf",
 }
 _SECTION_TYPES: dict[str, type] = {
+    "cpu": CpuSummary,
     "fixed": FixedMetrics,
     "agentx": AgentxResult,
     "scriptable": ScriptableResult,
@@ -889,6 +974,7 @@ class Report:
     server: ServerFacts | None = None
     gpu_monitor: tuple[GpuMonitorBlock, ...] = ()
     power: PowerSummary | None = None
+    cpu: CpuSummary | None = None
     fixed: FixedMetrics | None = None
     agentx: AgentxResult | None = None
     scriptable: ScriptableResult | None = None
@@ -1002,12 +1088,14 @@ __all__ = [
     "AGENTX_INTVTY_KEYS",
     "AGENTX_LATENCY_KEYS",
     "AGENTX_THROUGHPUT_KEYS",
+    "CPU_SUMMARY_KEYS",
     "FIXED_METRIC_KEYS",
     "GPU_METRIC_KEYS",
     "REPORT_KEYS",
     "REPORT_SCHEMA",
     "STEPS_BEFORE_SPAWN",
     "AgentxResult",
+    "CpuSummary",
     "EvalDefinition",
     "EvalResult",
     "ExitCodes",

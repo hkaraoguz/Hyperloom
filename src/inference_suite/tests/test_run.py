@@ -27,6 +27,7 @@ import pytest
 import yaml
 
 from hyperloom_common import amd_smi, gpu_telemetry
+from hyperloom_common.cgroup_cpu import CpuFact, Unmeasured, binding_cpu
 from hyperloom_common.gpu_telemetry import RecorderSources
 from hyperloom_common.power_sources import SysfsNode
 from hyperloom_common.tests.test_gpu_telemetry import _AmdSmi, _sysfs
@@ -34,6 +35,7 @@ from inference_suite import cli, parser_check, run
 from inference_suite.contracts import (
     AgentxWorkload,
     BaseRef,
+    CpuSummary,
     Deadlines,
     FailedStep,
     FixedWorkload,
@@ -1069,12 +1071,25 @@ def test_cli_stop_on_a_pid_dir_without_a_server_reaps_nothing(tmp_path, capsys):
     assert json.loads(capsys.readouterr().out) == {"reaped": [], "survivors": []}
 
 
+def test_a_round_whose_cgroup_cannot_be_read_still_writes_its_report_with_the_cpu_unmeasured(rig, monkeypatch):
+    monkeypatch.setattr(run, "binding_cpu", lambda: binding_cpu(rig.tmp / "no-proc-cgroup", rig.tmp / "no-mount"))
+
+    result = run.run_round(rig.config("r1"))
+
+    report = result.report
+    assert report.run_status is RunStatus.COMPLETED, report.failure_detail
+    no_v2 = CpuFact.unmeasured(Unmeasured.NO_CGROUP_V2)
+    assert report.cpu == CpuSummary(CpuFact.measured(len(os.sched_getaffinity(0))), no_v2, no_v2, None)
+    assert Report.from_document(json.loads(result.layout.report.read_text())) == report
+
+
 def test_an_external_round_measures_a_server_it_neither_starts_nor_holds_to_the_local_install(rig):
     pid_dir = rig.tmp / "pids"
     boot = rig.config(
         "boot", workload=WorkloadKind.NONE, fixed=None, lifecycle=Lifecycle(LifecycleMode.BOOT, str(pid_dir))
     )
-    assert run.run_round(boot).report.run_status is RunStatus.COMPLETED
+    booted = run.run_round(boot).report
+    assert booted.run_status is RunStatus.COMPLETED and booted.cpu is None, "a round with no load has no cpu section"
     rig.installed = "0.0.1"
     rig.refusal = FlagRefusal((RefusedFlag("--disable-radix-cache", LayerSource.BASE),), "unrecognized arguments")
 
@@ -1084,6 +1099,8 @@ def test_an_external_round_measures_a_server_it_neither_starts_nor_holds_to_the_
     assert report.run_status is RunStatus.COMPLETED, report.failure_detail
     assert report.fixed is not None and report.server is not None and report.server.reused
     assert report.server.log_range is None and not layout.server_log.exists()
+    external = CpuFact.unmeasured(Unmeasured.EXTERNAL_SERVER)
+    assert report.cpu == CpuSummary(external, external, external, None)
     launch = Launch.from_document(json.loads(layout.launch.read_text()))
     assert (launch.framework.version_check, launch.framework.import_roots) == (VersionCheck.NOT_HELD, {})
     assert (pid_dir / "server.pid").exists()
