@@ -96,6 +96,7 @@ from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Protocol
 
+from hyperloom_common.cgroup_cpu import cgroup_v2_path
 from hyperloom_common.env import is_truthy
 
 log = logging.getLogger(__name__)
@@ -899,8 +900,8 @@ def _mount_fs_type(mountinfo: str, path: str) -> str | None:
 
 def _cgroup_memory(cgroup_root: Path, proc_cgroup: str) -> Memory | None:
     """The cgroup v2 limit and use of the process whose ``/proc/<pid>/cgroup`` is ``proc_cgroup``, ``None`` without one."""
-    own = next((line[3:] for line in proc_cgroup.splitlines() if line.startswith("0::")), None)
-    candidates = [cgroup_root / own.lstrip("/")] if own else []
+    own = cgroup_v2_path(proc_cgroup)
+    candidates = [cgroup_root / own] if own is not None else []
     candidates.append(cgroup_root)
     for directory in candidates:
         try:
