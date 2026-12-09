@@ -32,6 +32,7 @@ from hyperloom.common.ports import pick_server_port
 from hyperloom.common.dep_checkouts import resolve_dep_dir
 from hyperloom.inference_optimizer.pinned_change import ServerPins
 from hyperloom.orchestrator.state.base_launch import frozen_base
+from hyperloom.orchestrator.state.shared_state import SharedState
 from inference_suite import RoundResult, manifest_sha256, run_round
 from inference_suite.contracts import (
     BaseLaunch,
@@ -107,6 +108,7 @@ class SuiteRoute:
     """What every inference_suite round of one attempt runs on; ``manifest_sha256`` is ``None`` when nothing is staged.
 
     ``server_url`` is the server the attempt's rounds measure without starting it, ``None`` when they serve locally.
+    ``pins`` are the server flags the session pinned, which every round holds.
     """
 
     base: BaseLaunch
@@ -114,6 +116,7 @@ class SuiteRoute:
     tool_cache: Path
     manifest_sha256: str | None
     framework_python: str
+    pins: ServerPins
     server_url: str | None = None
 
 
@@ -204,6 +207,7 @@ def session_route(session_dir: Path) -> SuiteRoute | None:
         tool_cache=tool_cache,
         manifest_sha256=manifest_sha256(tool_cache),
         framework_python=_resolve_probe_python(frozen.launch.framework),
+        pins=SharedState.load_or_init(session_dir).server_pins,
         server_url=client_only_server_url(),
     )
 
@@ -277,7 +281,7 @@ def _settings(
         server_url=route.server_url,
         server_cpus=_server_cpus(),
         boot_budget_sec=boot_budget,
-        pins=ServerPins.exported(),
+        pins=route.pins,
     )
 
 
