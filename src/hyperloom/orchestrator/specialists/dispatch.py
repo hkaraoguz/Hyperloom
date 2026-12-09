@@ -331,6 +331,9 @@ class SpecialistDispatchCollaborator(CoordinatorCollaborator):
             _arch_notes = render_model_arch_compact(getattr(state, "model_arch", None))
             if _arch_notes:
                 params["arch_notes"] = _arch_notes
+        host_cpu = state.to_host_cpu_summary()
+        if host_cpu and "host_cpu_notes" not in params:
+            params["host_cpu_notes"] = host_cpu
 
         if domain in _MODEL_INFO_DOMAINS and "model_info" not in params:
             _minfo = getattr(state, "model_info", None)

@@ -22,6 +22,19 @@ Merged to `main` and not yet carried by a tagged release. Each entry moves
 into the [release](https://github.com/AMD-AGI/Hyperloom/releases) that ships
 it.
 
+- **Each round reports its host CPU, and the optimizer is told it.**
+  `report.json` is now `inference-suite-report/4` with a `cpu` section: the
+  CPUs the server can run on, the cgroup v2 `cpu.max` limit that binds the
+  round, and the share of CFS periods it was throttled in during the measured
+  window, each `unmeasured` with its reason where the host cannot say. The
+  first baseline whose throttling measured fixes these three facts for the
+  session; the orchestrator's context and every specialist's hardware section
+  then carry them, so a container that throttles its server can be seen as
+  CPU-bound. A container with no CPU quota counts no throttling, so an
+  unlimited host shows no Host CPU block in the prompts. The specialist resource record now reads the
+  cgroup the process is in rather than the mount root. See
+  [Upgrade](reference/upgrade.md).
+
 - **A conc sweep with no gaining commit sweeps the root alone.** When FINAL
   chose the root, chose nothing or chose a commit that did not gain, the sweep
   after CLOSE no longer reports `skipped`/`no_optimization`: it measures the

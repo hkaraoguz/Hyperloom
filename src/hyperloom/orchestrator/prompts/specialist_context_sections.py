@@ -65,6 +65,10 @@ def _section_hardware(inp: SpecialistPromptInputs) -> list[str]:
     if inp.arch_notes:
         rows.append("")
         rows.append(f"Model architecture (advisory): {inp.arch_notes}")
+    if inp.host_cpu_notes:
+        rows.append("")
+        rows.append("Host CPU (container, session baseline):")
+        rows.extend(inp.host_cpu_notes.splitlines())
     if inp.target_gap_notes:
         rows.append("")
         rows.append(inp.target_gap_notes)

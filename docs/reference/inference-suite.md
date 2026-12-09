@@ -384,7 +384,7 @@ One round writes one run directory and leaves it unchanged once the round ends.
 |---|---|
 | `config.yaml` | The round's config (`inference-suite-config/1`), stored verbatim. |
 | `launch.json` | The exact launch (`inference-suite-launch/1`), with the base it was composed on. |
-| `report.json` | What the round measured, or the step it failed at (`inference-suite-report/3`). Written last. |
+| `report.json` | What the round measured, or the step it failed at (`inference-suite-report/4`). Written last. |
 | `server.log` | The server's log. A `boot` or `reuse` round copies the bytes logged during the round and records their range. |
 | `server_ready_at` | `<ready unix time> <boot seconds>`; `0` boot seconds for a reused server. |
 | `server_boot_active_at` | `<unix time>`: the last time the booting server was seen working without a log line: its processes used at least a quarter of a CPU, or grew their resident memory (`VmRSS`) or the bytes they read (`rchar` + `read_bytes`) by at least 64 MiB per 10 s. The round rewrites it on each such sighting, so a watcher of the run directory sees the boot write. Memory or read growth is progress: it restarts the silence like a log line, and only the boot budget bounds it (memory is read because pre-faulting a file mapped from a network filesystem grows neither IO counter). A boot that neither logs, grows nor uses a quarter of a CPU for `pre_ready_silence_sec` ends as `server_silent_before_ready`; so does one that neither logs nor grows for 3600 s however busy its processes are, as a spinning collective is busy too. A reading that cannot be taken never counts. |
@@ -466,6 +466,33 @@ the same span (`accumulator_check`); beyond 5% it is the warning
 `gpu_monitor` is derived from the same samples. `power.json`, the `power` section
 and `gpu_monitor` number cards by amd-smi index, not by the round's
 `ROCR_VISIBLE_DEVICES` numbers.
+
+## Host CPU
+
+`report.json`'s `cpu` section holds the host CPU the round's load ran with,
+read from the cgroup v2 limit that binds the round's processes:
+
+| Key | Meaning |
+|---|---|
+| `cpus_visible` | The CPUs the server can run on: the config's `server.cpus` when it pins the server, else the round's own CPU affinity. |
+| `cpu_limit` | The tightest `cpu.max` quota, in CPUs (quota / period), of the cgroups from the round's own up to the cgroup mount. |
+| `throttled_pct` | The share of CFS periods, 0 to 100, that cgroup was throttled in between the two ends of the measured window. |
+| `window_sec` | The seconds between those two reads; `null` unless `throttled_pct` is measured. |
+
+Each of the first three is an object `{"state", "value", "reason"}`. `state` is
+`measured`, with the number in `value`; `unlimited`, for a `cpu_limit` no
+cgroup up to the mount sets a quota for; or `unmeasured`, with `reason` one of
+`no cgroup v2`, `unreadable cpu.max`, `no cpu quota` (an unlimited container
+counts no CFS periods), `no cpu.stat nr_periods`, `zero periods`, `mark
+missing` (the measured window never closed) or `external server` (an
+`external` round: its server runs on another host). An unmeasured fact is never
+written as unlimited or `0`. The section is `null` for a round whose measured
+window never opened: a round with no load, or one that failed before it.
+
+Each end is read when the round marks it, not at the instant the mark carries.
+A fixed round marks its measured window before its client process starts (its
+energy takes the client's own stamps instead), so the client's start-up is
+inside the window and dilutes the percentage.
 
 ## report.json
 

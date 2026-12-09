@@ -321,6 +321,7 @@ async def test_compose_prompt_orchestration_deadline_imminent_warning(coord: Coo
 #: advisories lead, in the cached context; the plateau advisory moves with the session, so it is rendered per
 #: tick and lands last.
 _ORCHESTRATION_ADVISORIES = (
+    ("=== Host CPU (container, session baseline) ===", "shared_state", "to_host_cpu_summary"),
     ("=== Warm start (Recipe KB T0) ===", "shared_state", "to_warm_start_summary"),
     ("=== Current gaps ===", "shared_state", "to_gaps_summary"),
     (None, "conversation", "_specialist_findings_block"),

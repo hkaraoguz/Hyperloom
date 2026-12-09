@@ -295,7 +295,7 @@ async def test_resource_records_are_complete_and_appended(tmp_path: Path) -> Non
     cgroup = tmp_path / "cg"
     write_cgroup(cgroup, memory_max="4294967296", peak="1000000", oom=0, cpu_max="400000 100000")
     code = "import pathlib, time\nx = bytearray(20_000_000)\ntime.sleep(0.4)\npathlib.Path('specialist_done.json').write_text('{}')\n"
-    runner = make_runner(tmp_path / "session", cgroup_root=cgroup)
+    runner = make_runner(tmp_path / "session", cgroup_dir=lambda: cgroup)
     handle = await runner.launch(make_spec(ws, code=code, gpus=0))
     await wait_finished(runner, handle)
     await runner.collect(handle)
@@ -370,7 +370,7 @@ async def test_concurrency_at_start_counts_sessions_already_running(tmp_path: Pa
 async def test_a_process_killed_while_the_cgroup_counts_an_oom_is_recorded_as_oom_killed(tmp_path: Path) -> None:
     cgroup = tmp_path / "cg"
     write_cgroup(cgroup, memory_max="1000000", peak="1", oom=0, cpu_max=None)
-    runner = make_runner(tmp_path / "session", cgroup_root=cgroup)
+    runner = make_runner(tmp_path / "session", cgroup_dir=lambda: cgroup)
     handle = await runner.launch(make_spec(tmp_path / "w"))
     write_cgroup(cgroup, memory_max="1000000", peak="1", oom=1, cpu_max=None)
     os.kill(handle.pid, signal.SIGKILL)
@@ -384,7 +384,7 @@ async def test_a_process_killed_while_the_cgroup_counts_an_oom_is_recorded_as_oo
 async def test_the_same_sigkill_without_an_oom_event_is_not_called_oom(tmp_path: Path) -> None:
     cgroup = tmp_path / "cg"
     write_cgroup(cgroup, memory_max="1000000", peak="1", oom=0, cpu_max=None)
-    runner = make_runner(tmp_path / "session", cgroup_root=cgroup)
+    runner = make_runner(tmp_path / "session", cgroup_dir=lambda: cgroup)
     handle = await runner.launch(make_spec(tmp_path / "w"))
     os.kill(handle.pid, signal.SIGKILL)
     await wait_finished(runner, handle)
