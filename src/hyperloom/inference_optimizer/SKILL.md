@@ -414,21 +414,11 @@ brief:
   runs without it and a `custom_specialist_refused` observation names the rule.
   With `HYPERLOOM_CUSTOM_SPECIALIST_ONLY=1`
   FRAMEWORK_AGENT runs nothing else: Orchestration takes no turn there, the
-  custom task may run to the phase end with no lease extension, the Coordinator's own discovery, scout,
-  predictor and general bench are skipped, and the phase hints
+  custom task may run to the phase end with no lease extension, the Coordinator's own discovery, scout
+  and general bench are skipped, and the phase hints
   `skip_to_sweep` once the custom task (or its refused admission), its grid and
   its `integrate_patch` tasks are done; the exit goes to KERNEL_AGENT when that phase is
   enabled, else CYCLE_END, and later phases run as usual.
-- **PrimaTune predictor rows**: with `--primatune-endpoint` and
-  `--primatune-mode active`, the predictor's proposals lead the untested-proposal
-  block. Orchestration copies the ones worth a slot into its next `explore` grid
-  verbatim, keeping each row's name, fields and `provenance: primatune`; a row
-  that a queued or running grid already holds is listed by name only. A source
-  change arrives as a mandate: dispatch
-  `delegate{action_name='specialist', params={scope:'freeform', mode:'patch', primatune_mandate_id:'<id>', task_description:'<one line>'}}`
-  with the id copied verbatim, and the Coordinator substitutes the mandate's own
-  text for the one-line `task_description`. A `primatune_mandate_id` no predictor round
-  carries is denied (`unknown_primatune_mandate`) rather than dispatched.
 - **Plateau**: both arms' signals are computed every tick and rendered in the
   orchestration prompt. One arm dry is advisory — the phase stays open on the
   other lever. **Both arms dry advances the phase** via
@@ -737,8 +727,7 @@ python3 -m hyperloom optimize \
   --conc 64 \                  # client concurrency — pass the prompt's value; default 64
   --tp 1 --ep 1 \              # parallelism — pass the prompt's TP/EP; defaults 1/1
   --precision bf16 \           # match the checkpoint (bf16 default); use fp8 for an FP8 checkpoint
-  --max-hours 2 \
-  --compare-against-gpu B200   # optional — when set, fetches real InferenceX reference; when unset, target_analysis still runs and writes a 'no_target_gpu_configured' marker JSON
+  --max-hours 2
 ```
 
 **Caller responsibility (post-classify-removal)**: the in-loop `setup` /
@@ -774,14 +763,10 @@ and the operator's stated value is lost:
 | Shared NPM node | `--allow-shared-npm-node` | With NPM enabled the session refuses to start unless its visible-device mask covers every GPU on the node. Pass it only when the prompt says to run on part of an NPM node anyway, on every launch and resume; the cards left out are recorded with the session. |
 | Max model len | `--max-model-len` | Optional; auto-derived from ISL+OSL+headroom when omitted. On its own it pins nothing: candidates may still change the served context. |
 | Pinned server flags | `--pin-server-args` | Only when the prompt says a server flag must not change ("keep max-model-len at 128k", "do not touch max-num-seqs"). Comma-separated flag names, e.g. `max-model-len,max-num-seqs`; each keeps the value the operator gave it in `--server-args`, the `--reference-script` launch or (`max-model-len` on vLLM/ATOM) `--max-model-len`, so pass that value too. A named flag none of them set is pinned unset: no candidate may set it, so the server keeps choosing it ("let vLLM pick max-num-seqs"); a flag every round launches with cannot be pinned unset (the runner's model, address and metrics flags, the context flag on vLLM, ATOM and SGLang, SGLang's `--watchdog-timeout`), nor can one the base sets. On SGLang, `max-model-len` pins `--context-length`, which must be in `--server-args`. A round that would change or drop a pinned flag is refused (`pinned_arg_changed`). Pins govern only the servers Hyperloom's rounds start, not a GPU specialist's own servers or its `rebench` helper, the servers GEAK's own search starts (the rebench round that decides GEAK's promotion holds the pins), the forge-fusion serving smoke, or the operator's server in a client-only (`BENCHMARK_BASE_URL`) session. |
-| External reference GPU | `--compare-against-gpu` | `target_analysis` writes `target_analysis/target_baseline.json` for query/status metadata and `competitor_target.json` for both advisory and final-report comparisons. Without a target GPU it writes `reason="no_target_gpu_configured"` and clears the competitor target. AgentX reads accepted `current_best.total_throughput / state.tp` and `current_best.e2e_norm_intvty_p90` at `state.conc`; it does not reread raw results or recipes. Missing targets or axes remain unavailable. This is a cross-system advisory, not proof of identical measurement estimators or deployment, and never changes Objective or KEEP/REVERT. |
-| Target advisory | `--no-target-advisory` | Disable external-target hints in prompts without disabling final-report comparison. `primary_gap` uses the existing latency/throughput categories; the interactivity axis is displayed as interactivity. |
 | Quantization prelude | `--quantize` | Optional. Natural-language quantization request. Runs the quantization-agent once before the loop and rewrites `--model` to the quantized model. See Step 2b. Never runs on a resume. |
 | Env pins | `--extra-env NAME=VALUE` | Repeatable; forward **every** one verbatim as its own flag (do not drop any or fold into the `Environment:` block). The CLI persists them in `state.json` and serializes them into `$INFERENCE_OPTIMIZER_EXTRA_ENV`; a dropped pin is lost silently — e.g. a missing `SGLANG_USE_AITER=0` leaves the explore aiter-MoE filter blind. A `--resume-from` re-exports the persisted set, so re-pass them only to change the set. |
 | Session directory | `--session-dir DIR` | Only when a launcher must know the session path before the run starts. An absolute path below `$USER_DATA_PATH`; the new session is created in exactly that directory instead of `<model>/<UTC_ts>-<rand8>`. The CLI refuses it (exit 2) together with `--resume-from`, which names the directory it resumes. Absent, the directory is generated as before. |
 | Operator-defined specialist | `--custom-specialist-prompt-file` + `--custom-specialist-description` | Only when the prompt asks for a specialist with its own focus. Write the operator's focus text verbatim to a file and pass its path (max 16 KiB); the description is one line (max 200 chars) describing it in its own prompt. Pass both or neither. Export `HYPERLOOM_CUSTOM_SPECIALIST_ONLY=1` before launch only when the prompt asks to run that specialist alone. The CLI refuses them (exit 2) together with `--no-framework-agent`, `--research-lane-capacity 0` or `--reset-state`. Persisted in `state.json`; a `--resume-from` keeps the stored definition, so re-pass both only to replace it, or pass `--reset-state` alone to clear it. |
-| PrimaTune predictor | `--primatune-endpoint` + `--primatune-mode` | Only when the prompt names a PrimaTune service. `active` queues its proposals for benchmarking; `shadow`, the default with an endpoint, only logs them; `off` disables an endpoint the environment exports. Not persisted: a `--resume-from` relaunch needs the flags again unless the shell exports `HYPERLOOM_PREDICTOR_ENDPOINT` / `HYPERLOOM_PREDICTOR_MODE`. See `docs/reference/primatune-predictor.md`. |
-
 ### Step 2b — Optional quantization prelude (`--quantize`)
 
 When the user asks to **quantize the model before optimizing** (e.g. "quantize
