@@ -13,6 +13,7 @@ from dataclasses import replace
 import pytest
 
 from hyperloom.orchestrator.actions.executors.gpu._gpu_metrics import gpu_metrics_from_report
+from hyperloom_common.cgroup_cpu import CpuFact, Unmeasured
 from inference_suite.contracts import (
     AGENTX_CONTEXT_OVERFLOW,
     FIXED_METRIC_KEYS,
@@ -20,6 +21,7 @@ from inference_suite.contracts import (
     REPORT_KEYS,
     REPORT_SCHEMA,
     AgentxResult,
+    CpuSummary,
     EvalDefinition,
     EvalProbe,
     EvalResult,
@@ -43,6 +45,7 @@ from inference_suite.contracts.report import (
     AGENTX_COUNT_KEYS,
     AGENTX_LATENCY_KEYS,
     AGENTX_THROUGHPUT_KEYS,
+    CPU_SUMMARY_KEYS,
     POWER_SUMMARY_KEYS,
     PowerSummary,
 )
@@ -278,7 +281,7 @@ def _agentx_document(**counts: int | None) -> dict[str, object]:
 
 def test_a_report_of_the_current_schema_states_whether_the_replay_read_its_dataset_from_the_cache() -> None:
     document = _agentx_document()
-    assert document["schema"] == REPORT_SCHEMA == "inference-suite-report/3"
+    assert document["schema"] == REPORT_SCHEMA == "inference-suite-report/4"
     assert Report.from_document(document).agentx.dataset_cache_hit is False
     del document["agentx"]["dataset_cache_hit"]
     with pytest.raises(ReportError, match="missing dataset_cache_hit"):
@@ -351,6 +354,49 @@ def test_a_report_without_its_power_section_or_agentx_token_counts_is_refused() 
         Report.from_document(without_power)
     del document["agentx"]["counts"]["input_tokens"]
     with pytest.raises(ReportError, match="missing input_tokens"):
+        Report.from_document(document)
+
+
+_CPU = CpuSummary(CpuFact.measured(512), CpuFact.measured(32.0), CpuFact.measured(20.5), 61.25)
+
+
+def test_the_cpu_section_round_trips_a_measured_an_unlimited_and_an_unmeasured_host() -> None:
+    no_quota = CpuSummary(CpuFact.measured(8), CpuFact.unlimited(), CpuFact.unmeasured(Unmeasured.NO_CPU_QUOTA), None)
+    external = CpuSummary(*[CpuFact.unmeasured(Unmeasured.EXTERNAL_SERVER)] * 3, None)
+    for cpu in (_CPU, no_quota, external):
+        report = _report(cpu=cpu)
+        document = _document(report)
+        assert tuple(document["cpu"]) == CPU_SUMMARY_KEYS
+        assert Report.from_document(document) == report
+    assert _document(_report(cpu=no_quota))["cpu"]["throttled_pct"] == {
+        "state": "unmeasured",
+        "value": None,
+        "reason": "no cpu quota",
+    }
+    assert _document(_report())["cpu"] is None
+
+
+@pytest.mark.parametrize(
+    ("change", "match"),
+    [
+        ({"throttled_pct": {"state": "measured", "value": 100.5, "reason": None}}, "from 0 to 100"),
+        ({"throttled_pct": {"state": "unmeasured", "value": None, "reason": "zero periods"}}, "set exactly when"),
+        ({"window_sec": None}, "set exactly when"),
+        ({"throttled_pct": {"state": "unlimited", "value": None, "reason": None}}, "never unlimited"),
+        ({"cpu_limit": {"state": "unmeasured", "value": None, "reason": None}}, "unmeasured CPU fact"),
+    ],
+    ids=[
+        "percent above 100",
+        "window without a measured percent",
+        "measured percent without a window",
+        "unlimited throttling",
+        "unmeasured without a reason",
+    ],
+)
+def test_a_cpu_section_off_contract_is_refused(change: dict[str, object], match: str) -> None:
+    document = _document(_report(cpu=_CPU))
+    document["cpu"].update(change)
+    with pytest.raises(ReportError, match=match):
         Report.from_document(document)
 
 

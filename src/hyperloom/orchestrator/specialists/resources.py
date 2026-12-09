@@ -20,6 +20,7 @@ import os
 from dataclasses import dataclass
 from pathlib import Path
 
+from hyperloom_common.cgroup_cpu import parse_cpu_max
 from hyperloom_common.proctree import cpu_ticks, descendants, rss_bytes
 
 __all__ = [
@@ -123,24 +124,21 @@ def _read_oom_kill(path: Path) -> int | None:
     return None
 
 
-def read_container_cgroup(root: Path = Path("/sys/fs/cgroup")) -> ContainerSnapshot:
-    """Read the cgroup v2 files of ``root``; a v1 or unmounted hierarchy reads as all ``None``."""
-    base = Path(root)
-    if not (base / "cgroup.controllers").exists():
+def read_container_cgroup(cgroup: Path | None) -> ContainerSnapshot:
+    """Read the cgroup v2 files of ``cgroup``, this process's own as
+    :func:`hyperloom_common.cgroup_cpu.own_cgroup_dir` finds it; ``None``, or a directory that is no v2 cgroup, reads
+    as all ``None``."""
+    if cgroup is None or not (cgroup / "cgroup.controllers").exists():
         return ContainerSnapshot()
     try:
-        parts = (base / "cpu.max").read_text(encoding=UTF8).split()
+        text = (cgroup / "cpu.max").read_text(encoding=UTF8)
     except OSError:
-        parts = []  # an unreadable cpu.max leaves both CPU fields None: unknown, not unlimited
-    quota: int | None = None
-    period: int | None = None
-    if len(parts) == 2 and parts[1].isdigit():
-        period = int(parts[1])
-        quota = int(parts[0]) if parts[0].isdigit() else None
+        text = ""  # an unreadable cpu.max leaves both CPU fields None: unknown, not unlimited
+    quota, period = parse_cpu_max(text)
     return ContainerSnapshot(
-        memory_max_bytes=_read_int(base / "memory.max"),
-        memory_peak_bytes=_read_int(base / "memory.peak"),
-        oom_kill=_read_oom_kill(base / "memory.events"),
+        memory_max_bytes=_read_int(cgroup / "memory.max"),
+        memory_peak_bytes=_read_int(cgroup / "memory.peak"),
+        oom_kill=_read_oom_kill(cgroup / "memory.events"),
         cpu_quota_us=quota,
         cpu_period_us=period,
     )

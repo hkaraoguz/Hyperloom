@@ -498,6 +498,18 @@ sweeps such a session again. Each such session now spends one baseline sweep
 after CLOSE; turn the sweep off (`--no-enable-conc-sweep`, hosted
 `multibranch.conc_sweep: false`) where that time is not wanted.
 
+### Required: `report.json` is `inference-suite-report/4`, with a `cpu` section
+
+`report.json` is written as `inference-suite-report/4`. It adds the `cpu`
+section: the CPUs the server can run on, the cgroup v2 CPU limit that binds the
+round, and the share of CFS periods it was throttled in during the measured
+window (see [Host CPU](inference-suite.md#host-cpu)). A script that
+checks the schema string must accept `/4`. `Report.from_document` reads only
+`/4`, so a `TARGET_DIR` baseline (`TargetBaselineObjective`) that points at
+another session's rounds, and the `hyperloom.measure` readers of a run
+directory, refuse the `/3` reports an earlier release wrote: point them at
+rounds this release measured.
+
 ### Required: `hyperloom-multibranch` exits 3, not 2, for a session another process holds
 
 `hyperloom-multibranch run --resume`, `final-only` and `conc-sweep` now exit 3 when another run holds the session's
@@ -964,7 +976,8 @@ gate to skip a listed model type skips it itself.
 
 `report.json` is written as `inference-suite-report/3`, with
 `agentx.dataset_cache_hit`. A script that checks the schema string must accept
-it; `/1` and `/2` reports still read.
+it. `Report.from_document` reads only the schema the release writes, so `/1`
+and `/2` reports no longer read.
 
 ### Required: `SWEEP` is renamed `CYCLE_END` and runs no concurrency sweep
 
