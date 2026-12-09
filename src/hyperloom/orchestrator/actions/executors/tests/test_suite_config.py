@@ -17,7 +17,13 @@ from pathlib import Path
 import pytest
 import yaml
 
-from hyperloom.orchestrator.actions.executors._suite.config import RoundSettings, fixed_workload, suite_config
+from hyperloom.inference_optimizer.cli.pinned_server_args import PinSources, resolve_pins
+from hyperloom.inference_optimizer.pinned_change import ServerPins
+from hyperloom.orchestrator.actions.executors._suite.config import (
+    RoundSettings,
+    fixed_workload,
+    suite_config,
+)
 from hyperloom.orchestrator.actions.executors._suite.rounds import point_server
 from hyperloom.orchestrator.actions.executors.workload._workload_envs import (
     BenchmarkTarget,
@@ -27,15 +33,17 @@ from hyperloom.orchestrator.actions.executors.workload._workload_envs import (
 from hyperloom.orchestrator.state.tests._session_base import freeze_base
 from inference_suite import LaunchQuery, SourceSnapshot, resolve_base
 from inference_suite.argv import argv_flag_occurrences, canonical_flag_name, normalize_argv
-from inference_suite.compose import READY_TIMEOUT_SEC, RoundFacts, compose
+from inference_suite.compose import READY_TIMEOUT_SEC, Refusal, RoundFacts, compose
 from inference_suite.contracts import (
     BaseLaunch,
     ConfigError,
+    FailedStep,
     GpuTelemetry,
     Lifecycle,
     LifecycleMode,
     PromptDataset,
     RunPaths,
+    SourceKind,
     SuiteConfig,
     Telemetry,
     Workload,
@@ -586,15 +594,134 @@ def test_a_point_of_a_session_whose_base_occupies_more_cards_than_its_tp_is_pinn
 
 def _materialized_launch(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, layer: LaunchLayer) -> Launch:
     """The launch a round composes from a point the main flow materialized on the session's frozen base."""
+    composed = _materialized(tmp_path, monkeypatch, layer)
+    assert isinstance(composed, Launch), composed
+    return composed
+
+
+def _materialized(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    layer: LaunchLayer,
+    *,
+    framework: str = "sglang",
+    operator_args: str = "",
+    pinned: tuple[str, ...] = (),
+    unset: tuple[str, ...] = (),
+    base: BaseLaunch | None = None,
+) -> Launch | Refusal:
+    """What a round composes from a point the main flow materialized on ``base`` (the framework's resolved base by
+    default) under the operator's args and pins."""
     session = tmp_path / "session"
-    base = freeze_base(session, _base("sglang"))
+    base = freeze_base(session, base or _base(framework))
     monkeypatch.setenv("INFERENCE_OPTIMIZER_CURRENT_SESSION_DIR", str(session))
-    monkeypatch.delenv("INFERENCE_OPTIMIZER_SERVER_ARGS", raising=False)
-    recipe = _point("sglang")
-    del recipe["benchmark"]["envs"]["EXTRA_SGLANG_ARGS"]
+    monkeypatch.setenv("INFERENCE_OPTIMIZER_SERVER_ARGS", operator_args)
+    recipe = _point(framework)
+    del recipe["benchmark"]["envs"][_EXTRA[framework][0]]
     source = tmp_path / "recipe.yaml"
     source.write_text(yaml.safe_dump(recipe), encoding="utf-8")
     point = materialize_config_with_envs(
         source, tmp_path / "point", launch=layer, target=BenchmarkTarget(model_path=_MODEL)
     )
-    return _launch(suite_config(yaml.safe_load(point.read_text(encoding="utf-8")), base, _settings()), base)
+    settings = replace(_settings(), pins=ServerPins(pinned, unset))
+    config = suite_config(yaml.safe_load(point.read_text(encoding="utf-8")), base, settings)
+    return compose(config, base, RoundFacts(_SHA, "0.0.0", VersionCheck.NOT_APPLICABLE))
+
+
+_PINNED = ("--chunked-prefill-size", "4096")
+
+
+def test_a_round_serves_the_operators_pinned_flag(tmp_path, monkeypatch) -> None:
+    launch = _materialized(
+        tmp_path, monkeypatch, LaunchLayer(), operator_args="--chunked-prefill-size 4096", pinned=_PINNED
+    )
+
+    assert isinstance(launch, Launch), launch
+    assert ("chunked-prefill-size", ("4096",)) in _flags(launch.argv[len(launch.entrypoint) :])
+
+
+@pytest.mark.parametrize(
+    ("layer", "detail"),
+    [
+        (
+            LaunchLayer(extra_server_args="--chunked-prefill-size 8192"),
+            "the user layer sets --chunked-prefill-size 8192",
+        ),
+        (LaunchLayer(remove_args=["--chunked-prefill-size"]), "no layer sets --chunked-prefill-size"),
+        (
+            LaunchLayer(extra_server_args="--trust-remote-code --tensor-parallel-size 2", args_mode="replace"),
+            "no layer sets --chunked-prefill-size",
+        ),
+    ],
+    ids=["another_value", "remove_args", "args_mode_replace"],
+)
+def test_a_variant_that_changes_or_drops_a_pinned_operator_flag_is_refused(tmp_path, monkeypatch, layer, detail):
+    refusal = _materialized(tmp_path, monkeypatch, layer, operator_args="--chunked-prefill-size 4096", pinned=_PINNED)
+
+    assert isinstance(refusal, Refusal), refusal
+    assert refusal.step is FailedStep.PINNED_ARG_CHANGED
+    assert detail in refusal.detail
+
+
+@pytest.mark.parametrize(
+    ("layer", "refused"),
+    [
+        (LaunchLayer(), None),
+        (LaunchLayer(extra_server_args="--max-running-requests 64"), "the user layer sets --max-running-requests 64"),
+        (LaunchLayer(extra_server_args="--max-running-req 64"), "the user layer sets --max-running-req 64"),
+    ],
+    ids=["left-unset", "set", "abbreviated"],
+)
+def test_a_round_holds_a_flag_the_operator_pinned_unset(tmp_path, monkeypatch, layer, refused) -> None:
+    composed = _materialized(tmp_path, monkeypatch, layer, unset=("--max-running-requests",))
+
+    if refused is None:
+        assert isinstance(composed, Launch), composed
+        assert "max-running-requests" not in {name for name, _ in _flags(composed.argv[len(composed.entrypoint) :])}
+        return
+    assert isinstance(composed, Refusal), composed
+    assert composed.step is FailedStep.PINNED_ARG_CHANGED
+    assert composed.detail == f"--max-running-requests is pinned unset; {refused}"
+
+
+def test_a_vllm_round_without_the_flag_serves_its_max_model_len_which_a_pin_holds(tmp_path, monkeypatch) -> None:
+    held = _materialized(tmp_path, monkeypatch, LaunchLayer(), framework="vllm", pinned=("--max-model-len", "8192"))
+    other = _materialized(tmp_path, monkeypatch, LaunchLayer(), framework="vllm", pinned=("--max-model-len", "131072"))
+
+    assert isinstance(held, Launch), held
+    assert isinstance(other, Refusal) and "the user layer sets --max-model-len 8192" in other.detail
+
+
+_JSON_OVERRIDE = "--json-model-override-args"
+
+
+@pytest.mark.parametrize(
+    "operator_args",
+    [
+        f'{_JSON_OVERRIDE} {{"rope_type":"1"}}',
+        f'{_JSON_OVERRIDE} {{"url":"http://h:1"}}',
+        f'{_JSON_OVERRIDE}={{"rope_type":"1"}}',
+        "--chunked-prefill-size=4096",
+    ],
+    ids=["json-numeric-string", "json-with-colon", "json-assigned", "assigned"],
+)
+def test_a_pin_taken_from_the_operators_server_args_is_the_value_the_round_serves(tmp_path, monkeypatch, operator_args):
+    name = canonical_flag_name(operator_args.split()[0].partition("=")[0])
+    pins = resolve_pins((name,), PinSources("sglang", operator_args, None, None)).served
+
+    launch = _materialized(tmp_path, monkeypatch, LaunchLayer(), operator_args=operator_args, pinned=pins)
+
+    assert isinstance(launch, Launch), launch
+    assert (name, pins[1:]) in _flags(launch.argv[len(launch.entrypoint) :])
+
+
+def test_a_json_pin_taken_from_the_reference_script_is_the_value_the_round_serves(tmp_path, monkeypatch) -> None:
+    resolved = _base("sglang")
+    base = replace(resolved, args=(*resolved.args, _JSON_OVERRIDE, '{"rope_type":"1"}'))
+    script = replace(base, source=replace(base.source, kind=SourceKind.USER_FILE))
+    pins = resolve_pins(("json-model-override-args",), PinSources("sglang", "", script, None)).served
+
+    launch = _materialized(tmp_path, monkeypatch, LaunchLayer(), pinned=pins, base=base)
+
+    assert pins == (_JSON_OVERRIDE, '{"rope_type":"1"}')
+    assert isinstance(launch, Launch), launch

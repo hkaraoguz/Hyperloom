@@ -14,6 +14,7 @@ from pathlib import Path
 import pytest
 
 from hyperloom.inference_optimizer.cli import bootstrap as cb
+from hyperloom.inference_optimizer.pinned_change import ServerPins
 from hyperloom.orchestrator.state.shared_state import SharedState
 
 
@@ -45,7 +46,6 @@ def _args(**overrides):
         no_framework_agent=True,
         research_scout=False,
         research_scout_interval=0,
-        target_advisory=False,
         recipe_sediment=False,
         enable_conc_sweep=True,
         conc_sweep_concs=(1, 4, 8),
@@ -232,6 +232,26 @@ def test_seed_records_an_explicit_zero_research_lane_capacity(
 
     assert state.research_lane_capacity == 0
     assert SharedState.load_or_init(tmp_path).research_lane_capacity == 0
+
+
+def test_seed_records_the_pinned_server_args_a_resume_keeps(tmp_path: Path, monkeypatch) -> None:
+    _neutralize_seed_io(monkeypatch)
+
+    cb._seed_shared_state(
+        tmp_path,
+        _args(),
+        session_id="s-pins",
+        framework="vllm",
+        settled=cb.SettledLaunch(
+            compute_partition={},
+            gpu_power_settings={},
+            base=None,
+            pins=ServerPins(("--max-model-len", "131072"), ("--max-num-seqs",)),
+        ),
+    )
+
+    state = SharedState.load_or_init(tmp_path)
+    assert (state.operator_pinned_args, state.operator_pinned_unset) == ("--max-model-len 131072", "--max-num-seqs")
 
 
 def test_seed_records_the_launch_verdict_for_the_partition_shape(

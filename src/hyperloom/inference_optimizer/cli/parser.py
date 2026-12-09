@@ -29,6 +29,7 @@ from .optimize_args import (
     add_target_arguments,
     add_workload_arguments,
 )
+from .pinned_server_args import pin_names
 from .recover import add_recover_subparser
 from .session_target import add_session_dir_argument
 from hyperloom_common.credential_names import is_credential_env_name
@@ -256,6 +257,25 @@ def _add_parallelism_arguments(opt: argparse.ArgumentParser) -> None:
     )
 
 
+def _add_pin_argument(opt: argparse.ArgumentParser) -> None:
+    """Add ``optimize``'s ``--pin-server-args``."""
+    opt.add_argument(
+        "--pin-server-args",
+        dest="pin_server_args",
+        type=pin_names,
+        default=None,
+        help="Comma-separated server flags no candidate may change, e.g. 'max-model-len,max-num-seqs'. Each keeps the "
+        "value the operator gave it: --server-args, else the --reference-script launch, else (max-model-len on vLLM "
+        "and ATOM) an explicit --max-model-len / $MAX_MODEL_LEN. A flag none of them set is pinned unset: no round "
+        "may set it, so the server keeps choosing it; one every round launches with (the runner's model, address, "
+        "served-name and metrics flags, vLLM's and ATOM's --max-model-len, sglang's --context-length and "
+        "--watchdog-timeout) is an error. max-model-len names the framework's context flag (sglang's "
+        "--context-length). A round whose launch serves a pinned flag at another value, without it, or sets an unset "
+        "one, is refused (pinned_arg_changed). --max-model-len alone pins nothing. On a resume, passing it again "
+        "re-pins; otherwise the session's pins are kept.",
+    )
+
+
 def _add_budget_arguments(opt: argparse.ArgumentParser) -> None:
     """Add the variant-skip list, wall-clock budget and sequence-length flags of ``optimize``."""
     opt.add_argument(
@@ -325,27 +345,6 @@ def _add_model_context_arguments(opt: argparse.ArgumentParser) -> None:
             "model context (attention variant, KV/token, experts, MTP, ...) "
             "the SKILL launcher writes <session_dir>/model_arch.json, which "
             "is injected into prompts but drives no gating."
-        ),
-    )
-    opt.add_argument(
-        "--compare-against-gpu",
-        type=str,
-        default=None,
-        help=(
-            "Reference GPU hardware key for external baseline comparison "
-            "(e.g. b300 / mi355x / h200). target_analysis ALWAYS runs first, "
-            "before baseline, and always writes "
-            "$SESSION_DIR/target_analysis/target_baseline.json + a short "
-            "MD report. When this flag is set, the JSON carries the "
-            "matching InferenceX (https://inferencex.semianalysis.com) "
-            "reference data point; when unset, the JSON carries a "
-            "structured reason='no_target_gpu_configured' marker so the "
-            "report still has a deterministic 'External baseline' "
-            "section. The reference is API-measured and never influences "
-            "the Objective, scoring, or any KEEP/REVERT gate; a matching "
-            "row is surfaced to the gap advisory as direction only. "
-            "Other dimensions (model / framework / precision / ISL / OSL) "
-            "are derived from the corresponding CLI arguments."
         ),
     )
     opt.add_argument("--max-ticks", type=int, default=None, help="Hard tick cap (None = unlimited; mostly for tests)")
@@ -430,6 +429,7 @@ def _build_parser() -> argparse.ArgumentParser:
     add_framework_arguments(opt)
     add_cluster_arguments(opt)
     _add_parallelism_arguments(opt)
+    _add_pin_argument(opt)
     _add_budget_arguments(opt)
     add_workload_arguments(opt)
     add_base_launch_arguments(opt)

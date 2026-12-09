@@ -260,7 +260,7 @@ async def test_pruned_family_survives_coordinator_restart(session_dir):
             "orchestration",
             Intent(
                 type=IntentType.PRUNE_BRANCH,
-                payload={"family": "target_analysis", "reason": "expensive"},
+                payload={"family": "baseline", "reason": "expensive"},
             ),
         )
     finally:
@@ -269,12 +269,12 @@ async def test_pruned_family_survives_coordinator_restart(session_dir):
     # Fresh Coordinator must still observe the prune after restart.
     c2 = Coordinator(session_dir, backends=_backends_full())
     try:
-        assert c2.shared_state.is_pruned("target_analysis")
+        assert c2.shared_state.is_pruned("baseline")
         # Prune is advisory: a delegate the phase allows still queues its task.
         await c2.router.handle_intent(
-            "orchestration", Intent(type=IntentType.DELEGATE, payload={"action_name": "target_analysis"})
+            "orchestration", Intent(type=IntentType.DELEGATE, payload={"action_name": "baseline"})
         )
-        assert [t.kind for t in await c2.tasks.queued()] == ["target_analysis"]
+        assert [t.kind for t in await c2.tasks.queued()] == ["baseline"]
         obs = await c2.bus.tail(topic="observation")
         assert any(m.payload.get("kind") == "delegate_pruned_advisory" for m in obs)
     finally:
@@ -351,6 +351,88 @@ def test_current_setting_carries_the_args_the_best_was_launched_with(tmp_path, m
     assert " ".join(launch.args) == (
         '--moe-backend aiter --speculative-config {"method":"dspark","num_speculative_tokens":5} --max-num-seqs 128'
     )
+
+
+_LAUNCHED = "--trust-remote-code --tensor-parallel-size 1 --enable-prefix-caching"
+
+
+def _launched(args: str) -> dict:
+    return {"launch_evidence": {"requested_server_args": args}}
+
+
+@pytest.mark.parametrize(
+    ("framework", "pins", "best", "served"),
+    [
+        pytest.param(
+            "vllm",
+            "--max-model-len 4096 --enable-prefix-caching",
+            {"extra_server_args": "", "measurement": _launched(_LAUNCHED)},
+            f"vllm serve $MODEL {_LAUNCHED} --max-model-len 4096",
+            id="baseline",
+        ),
+        pytest.param(
+            "vllm",
+            "--max-model-len 4096 --enable-prefix-caching",
+            {"extra_server_args": "--max-num-seqs 128", "measurement": _launched(f"{_LAUNCHED} --max-num-seqs 128")},
+            f"vllm serve $MODEL {_LAUNCHED} --max-num-seqs 128 --max-model-len 4096",
+            id="explore-keep-stacked",
+        ),
+        pytest.param(
+            "vllm",
+            "--max-model-len 4096 --enable-prefix-caching",
+            {"extra_server_args": "--max-num-seqs 128 --enable-prefix-caching", "args_mode": "replace"},
+            "vllm serve $MODEL --max-num-seqs 128 --enable-prefix-caching --max-model-len 4096",
+            id="explore-keep-replace",
+        ),
+        pytest.param(
+            "vllm",
+            "--max-model-len 4096 --enable-prefix-caching",
+            {"extra_server_args": "--max-num-seqs 128"},
+            "vllm serve $MODEL --max-num-seqs 128 --max-model-len 4096 --enable-prefix-caching",
+            id="warm-replay-keep",
+        ),
+        pytest.param(
+            "vllm",
+            "--max-model-len 4096 --enable-prefix-caching",
+            {"extra_server_args": "--block-size 64", "measurement": _launched("--block-size 64")},
+            "vllm serve $MODEL --block-size 64 --max-model-len 4096 --enable-prefix-caching",
+            id="geak-keep",
+        ),
+        pytest.param(
+            "vllm",
+            "--no-enable-prefix-caching",
+            {"extra_server_args": "", "measurement": _launched("--max-num-seqs 128 --no-enable-prefix-caching")},
+            "vllm serve $MODEL --max-num-seqs 128 --no-enable-prefix-caching",
+            id="pinned-harness-flag",
+        ),
+        # vLLM merges every --<flag>.<key> into one object it reads after --<flag>, wherever each is written.
+        pytest.param(
+            "vllm",
+            """--compilation-config '{"cudagraph_mode":"FULL"}'""",
+            {"extra_server_args": "", "measurement": _launched("--compilation-config.cudagraph_mode NONE -tp 1")},
+            """vllm serve $MODEL -tp 1 --compilation-config '{"cudagraph_mode":"FULL"}'""",
+            id="dotted-sub-key-against-an-object-pin",
+        ),
+        pytest.param(
+            "sglang",
+            "--context-length 8192",
+            {"extra_server_args": "--max-running-requests 4"},
+            "python3 -m sglang.launch_server --model-path=$MODEL --max-running-requests 4 --context-length 8192",
+            id="sglang-context-pin",
+        ),
+    ],
+)
+def test_current_setting_serves_every_pin_whatever_the_kept_launch_recorded(
+    tmp_path, monkeypatch, framework, pins, best, served
+):
+    """The launcher serves each pinned flag at the operator's value, also when the kept record holds a delta alone."""
+    monkeypatch.setenv("MODEL_PATH", "/models/M")
+    state = SharedState(session_id="t", framework=framework, max_model_len=4096, operator_pinned_args=pins)
+    state.current_best = {"extra_envs": {}, **best}
+
+    state.save(tmp_path)
+
+    assert (tmp_path / "current_setting.sh").read_text().splitlines()[-1] == served
 
 
 def test_save_current_setting_prefers_persisted_framework(tmp_path, monkeypatch):

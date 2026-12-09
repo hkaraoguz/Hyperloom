@@ -36,10 +36,14 @@ _DATASET_ESTIMATE_NOTE = (
 )
 
 
+#: The sources :func:`_resolve_run_max_model_len` names for a value the operator gave rather than one the run derived.
+EXPLICIT_MAX_MODEL_LEN = ("--max-model-len", "$MAX_MODEL_LEN")
+
+
 def _resolve_run_max_model_len(args: argparse.Namespace) -> tuple[int, str]:
     """Resolve planning context; native AgentX serving context remains in its YAML."""
     if getattr(args, "max_model_len", None):
-        return int(args.max_model_len), "--max-model-len"
+        return int(args.max_model_len), EXPLICIT_MAX_MODEL_LEN[0]
     try:
         return resolve_run_max_model_len(
             str(args.model or ""), args.isl, args.osl, lengths_from_data=request_lengths_from_data()
@@ -63,7 +67,7 @@ def resolve_run_max_model_len(model: str, isl: int, osl: int, *, lengths_from_da
     max_model_len_env = os.environ.get("MAX_MODEL_LEN", "").strip()
     if max_model_len_env:
         try:
-            return _positive_int_arg(max_model_len_env), "$MAX_MODEL_LEN"
+            return _positive_int_arg(max_model_len_env), EXPLICIT_MAX_MODEL_LEN[1]
         except argparse.ArgumentTypeError as exc:
             raise ValueError(f"MAX_MODEL_LEN={max_model_len_env!r} is invalid: {exc}") from exc
     # AgentX replays real agentic traces whose lengths come from the corpus, so ISL/OSL are meaningless placeholders
@@ -250,26 +254,6 @@ def _export_operator_launch_shape(
         os.environ.pop(OPERATOR_EXTRA_ENV_VAR, None)
 
 
-def _export_predictor_settings(args: argparse.Namespace) -> None:
-    """Project ``--primatune-endpoint`` / ``--primatune-mode`` into the env the predictor reads.
-
-    An absent flag leaves the variable alone, so a value exported in the shell
-    still applies. Nothing is persisted: a ``--resume-from`` relaunch needs the
-    flags again unless the shell carries the variables.
-    """
-    from hyperloom.common import predictor_config
-
-    endpoint = str(getattr(args, "primatune_endpoint", "") or "").strip()
-    if endpoint:
-        os.environ[predictor_config.ENV_ENDPOINT] = endpoint
-    mode = str(getattr(args, "primatune_mode", "") or "").strip()
-    if mode:
-        os.environ[predictor_config.ENV_MODE] = mode
-    conf = predictor_config.load()
-    if conf.enabled:
-        print(f"  predictor          : {conf.mode} at {conf.endpoint}")
-
-
 def _resolve_run_topology(args: argparse.Namespace) -> None:
     """Settle this run's launch shape.
 
@@ -289,13 +273,14 @@ def _resolve_run_topology(args: argparse.Namespace) -> None:
     if not _is_resume:
         _resolve_workload_knobs(args)
     elif recorded:
+        # What --pin-server-args may pin: a context this resume states, before the recorded one replaces it.
+        args.operator_max_model_len = args.max_model_len
         _settle_resumed_workload(args, recorded)
     tp_resolved = max(1, int(getattr(args, "tp", 1) or 1))
 
     if not _is_resume:
         _export_workload_envs_for_optimize(args, tp_resolved=tp_resolved)
 
-    _export_predictor_settings(args)
     # The partition shape is deliberately NOT exported here.
 
     # User-declared grid skip list; re-export so subprocess executors inherit it (empty clears stale values).

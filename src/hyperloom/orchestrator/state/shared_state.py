@@ -36,6 +36,7 @@ from hyperloom_common.timeutil import now_iso
 from hyperloom_common.jsonio import read_json_strict
 from hyperloom.inference_optimizer.grading import resolved_grading
 from hyperloom.inference_optimizer.grid_server_args import strip_benchmark_harness_flags
+from hyperloom.inference_optimizer.pinned_change import ServerPins
 
 from ._shared_state.budget import _BudgetStateMixin
 from ._shared_state.enablement_round import EnablementRound
@@ -390,6 +391,10 @@ class SharedState(
     base_launch_digest: str = ""
     # Operator launch shape, persisted so a bare --resume serves the same contract.
     operator_server_args: str = ""
+    # ``--pin-server-args``: the pinned server flags with the operator's values, as one argv string, and the flags
+    # pinned unset, separated by spaces (``ServerPins``' two texts, written together).
+    operator_pinned_args: str = ""
+    operator_pinned_unset: str = ""
     # Operator-defined specialist (``--custom-specialist-*``); empty prompt means not configured.
     custom_specialist_prompt: str = ""
     custom_specialist_description: str = ""
@@ -561,8 +566,6 @@ class SharedState(
     # Research scout bookkeeping; master switch ``--no-research-scout``.
     research_scout_enabled: bool = True
     research_scout_interval: int = 3
-    # Master switch for advisory "External target gap" prompt block (``--no-target-advisory``); never gates Objective.
-    target_advisory_enabled: bool = True
     # Master switch for sedimenting KEEP/REVERT provenance into the persistent recipe; off => recipe stays ephemeral.
     recipe_sediment_enabled: bool = True
     # Round id of last scout dispatch so K-round re-dispatch fires once per qualifying round.
@@ -625,8 +628,6 @@ class SharedState(
     # no-gain cycle streak.
     gain_at_cycle_start: float = 0.0
     no_gain_cycle_streak: int = 0
-    # Decision points the PrimaTune predictor has been asked about (``predictor/pump.py``); each is asked once.
-    predictor_asked_keys: list[str] = field(default_factory=list)
     # Cyclic bottleneck re-direction: set when a cyclic config plateau winds the cycle down; the next macro-cycle's
     # prompt surfaces a redirect advisory off ``last_cycle_bottleneck``.
     pending_bottleneck_switch: bool = False
@@ -690,6 +691,11 @@ class SharedState(
         return cls(**filtered)
 
     @property
+    def server_pins(self) -> ServerPins:
+        """The server flags ``--pin-server-args`` pinned, which every round of the session holds."""
+        return ServerPins.read(self.operator_pinned_args, self.operator_pinned_unset)
+
+    @property
     def current_best_launch_args(self) -> str | None:
         """The complete server args the current best was launched with, as a serving recipe.
 
@@ -697,9 +703,13 @@ class SharedState(
         session base, operator ``--server-args``, the optimizer's delta -- where ``extra_server_args`` holds the
         delta alone. ``None`` when that launch was not recorded.
         """
-        evidence = ((self.current_best or {}).get("measurement") or {}).get("launch_evidence") or {}
-        launched = evidence.get("requested_server_args")
+        launched = self.current_best_launch_evidence.get("requested_server_args")
         return None if launched is None else strip_benchmark_harness_flags(launched)
+
+    @property
+    def current_best_launch_evidence(self) -> dict[str, Any]:
+        """The ``launch_evidence`` of the measurement the current best was promoted on; empty when none was recorded."""
+        return ((self.current_best or {}).get("measurement") or {}).get("launch_evidence") or {}
 
     # Mutators (Coordinator only — LLM agents go via intents)
     def add_pruned_family(self, family: str) -> bool:

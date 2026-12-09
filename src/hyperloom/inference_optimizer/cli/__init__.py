@@ -58,7 +58,6 @@ from .bootstrap import (
     resolve_session_base,
     resume_gpu_power_settings,
     SettledLaunch,
-    warn_without_target_gpu,
 )
 from hyperloom.orchestrator.actions.executors._aiter_jit import clean_stale_aiter_locks
 from hyperloom.common.launch_info import LaunchInfo, emit_launch_info
@@ -66,6 +65,7 @@ from hyperloom.common.perf_metric import agentx_enabled as _agentx_enabled
 
 from .model_catalog import _resolve_models_for_run
 from .launch_shape import (
+    EXPLICIT_MAX_MODEL_LEN,
     _export_operator_launch_shape,
     _launch_pins,
     _resolve_precision,
@@ -76,6 +76,7 @@ from .launch_shape import (
 from .quantization import (
     _run_quantization_prelude as _run_quantization_prelude,
 )
+from .pinned_server_args import PinSources, settle_pins
 from .recover import (
     _run_recover_session as _run_recover_session,
 )
@@ -179,6 +180,8 @@ class OrchestrationPromptContext:
     agentx_corpus_shape: Mapping[str, Any] | None = None
     agentx_grading: Mapping[str, Any] | None = None
     agentx_backend: str = ""
+    operator_pinned_args: str = ""
+    operator_pinned_unset: str = ""
 
 
 def _build_orchestration_prompt(
@@ -208,6 +211,8 @@ def _build_orchestration_prompt(
             agentx_corpus_shape=context.agentx_corpus_shape,
             agentx_grading=context.agentx_grading,
             agentx_backend=context.agentx_backend,
+            operator_pinned_args=context.operator_pinned_args,
+            operator_pinned_unset=context.operator_pinned_unset,
         ),
         cycle=PromptCycle(macro_cycle=int(macro_cycle), cycle_directive=cycle_directive, phase=phase),
         assets=PromptAssets(rules_fragment_path=_orchestration_rules_fragment_path()),
@@ -217,9 +222,9 @@ def _build_orchestration_prompt(
 def _reset_state_file(session_dir: Path, state: SharedState) -> None:
     """Back up ``state.json`` to ``state.json.preReset.<unix_ts>`` and start fresh (Recipe KB untouched).
 
-    The fresh state keeps ``framework``, the measurement identity and the workload shape of *state*: the session is
-    single-framework and keeps its measurement path and shape, nothing after this point re-derives them, the rounds
-    render the recorded shape, and a later resume checks the identity and the shape.
+    The fresh state keeps ``framework``, the measurement identity, the workload shape and the server pins of *state*: the
+    session is single-framework and keeps its measurement path and shape, nothing after this point re-derives them, the
+    rounds render the recorded shape and hold the recorded pins, and a later resume checks the identity and the shape.
     """
     state_path = session_dir / "state.json"
     if not state_path.exists():
@@ -230,9 +235,13 @@ def _reset_state_file(session_dir: Path, state: SharedState) -> None:
     except OSError as exc:
         log.warning("--reset-state: could not move %s → %s: %s", state_path, backup_path, exc)
         return
-    SharedState(framework=state.framework, **fresh_measurement_fields(state), **recorded_session_shape(state)).save(
-        session_dir
-    )
+    SharedState(
+        framework=state.framework,
+        **fresh_measurement_fields(state),
+        **recorded_session_shape(state),
+        operator_pinned_args=state.operator_pinned_args,
+        operator_pinned_unset=state.operator_pinned_unset,
+    ).save(session_dir)
     log.info(
         "--reset-state: backed up state.json to %s; session starts blank except for framework=%s.",
         backup_path.name,
@@ -280,8 +289,7 @@ def _exit_code_for_stop_reason(stop_reason: str | None, baseline_tput: float) ->
 def _write_cli_terminal_artifacts(session_dir: Path, state: SharedState, stop_reason: str | None) -> None:
     """Write the session's terminal artifacts in their established order.
 
-    A watchdog restart ends a leg, not the session, so it produces none of them
-    -- including the close-out package, which speaks for a finished run.
+    A watchdog restart ends a leg, not the session, so it produces none of them.
     """
     if stop_reason == SUPERVISOR_RESTART_REASON:
         return
@@ -313,26 +321,6 @@ def _write_cli_terminal_artifacts(session_dir: Path, state: SharedState, stop_re
             print(f"Final report      : {final_md}")
         except (OSError, ValueError, TypeError):
             log.exception("emergency final report write failed (non-fatal)")
-    try:
-        from hyperloom.inference_optimizer.trace.langfuse_emitter import flush_session, record_session_breakdown
-
-        flush_session(session_dir)
-        from ..breakdown import patch_breakdown_langfuse
-
-        patch_breakdown_langfuse(session_dir)
-        record_session_breakdown(session_dir)
-    except (OSError, ValueError):
-        log.debug("langfuse flush_session failed", exc_info=True)
-    # Safety net for paths that leave close_sequence_done False and never run
-    # the sequencer; ordered after langfuse so the package carries its patch.
-    try:
-        from ..breakdown import package_session_artifacts
-
-        pkg_path = package_session_artifacts(session_dir, session_id=str(getattr(state, "session_id", "") or ""))
-        if pkg_path is not None:
-            print(f"Artifact package  : {pkg_path}")
-    except (OSError, ValueError):
-        log.exception("session artifact package failed (non-fatal)")
 
 
 def _new_preflight_failure_session_dir(
@@ -444,13 +432,13 @@ def _create_fresh_session(args: argparse.Namespace, *, framework: str) -> _Sessi
     session_lock = _acquire_session_lock_or_exit(session_dir)
     # The base settles an open TP and EP, which the bound AgentX workload YAML records.
     base = resolve_session_base(session_dir, args, framework=framework)
+    pins = settle_pins(
+        args.pin_server_args,
+        PinSources(framework, str(args.server_args or "").strip(), base, args.operator_max_model_len),
+    )
     bind_benchmark(session_dir, args)
     manifest = write_manifest(session_dir, args=args)
     _persist_install_event(args, session_dir)
-    # One-shot Langfuse startup marker so a run killed before a breakdown still leaves a correlatable trace.
-    from hyperloom.inference_optimizer.trace.langfuse_emitter import record_session_start
-
-    record_session_start(session_dir)
     print(f"Session dir     : {session_dir}")
     print(f"Session id      : {manifest['session_id']}  (manifest label only)")
     _print_session_skeleton(session_dir)
@@ -483,7 +471,7 @@ def _create_fresh_session(args: argparse.Namespace, *, framework: str) -> _Sessi
         args,
         session_id=manifest["session_id"],
         framework=framework,
-        settled=SettledLaunch(compute_partition=compute_partition, gpu_power_settings=gpu_power, base=base),
+        settled=SettledLaunch(compute_partition=compute_partition, gpu_power_settings=gpu_power, base=base, pins=pins),
     )
     return _SessionStart(session_dir=session_dir, session_lock=session_lock, manifest=manifest)
 
@@ -564,8 +552,7 @@ async def _resume_session(args: argparse.Namespace) -> _SessionStart:
     _reexport_session_environment(
         args,
         state,
-        session_dir=session_dir,
-        session_id=str(session.manifest.get("session_id") or ""),
+        session=session,
         launch_shape=_OperatorLaunchShape(server_args=_resume_server_args, extra_env=_resume_extra_env),
     )
     # After the re-export, not before: both read the card and the framework it put back.
@@ -614,6 +601,8 @@ async def _seed_fresh_session(args: argparse.Namespace) -> _SessionStart:
     # MAX_MODEL_LEN is operator-overridable.
     max_model_len, max_model_len_source = _resolve_run_max_model_len(args)
     args.max_model_len = max_model_len
+    # What --pin-server-args may pin: the operator's own value, never one the run derived.
+    args.operator_max_model_len = max_model_len if max_model_len_source in EXPLICIT_MAX_MODEL_LEN else None
     os.environ["ISL"] = str(args.isl)
     os.environ["OSL"] = str(args.osl)
     os.environ["PRECISION"] = args.precision
@@ -685,6 +674,8 @@ def _install_system_prompts(
         agentx_corpus_shape=state.agentx_corpus_shape,
         agentx_grading=state.grading,
         agentx_backend=state.agentx_backend,
+        operator_pinned_args=state.operator_pinned_args,
+        operator_pinned_unset=state.operator_pinned_unset,
     )
     prompts = {
         "orchestration": args.orch_prompt
@@ -912,8 +903,6 @@ async def _run_optimize(args: argparse.Namespace) -> int:
         macro_cycle=_initial_macro_cycle,
     )
     _print_backend_banner(args, backends, lineup)
-
-    warn_without_target_gpu(args)
 
     stop_reason: str | None = None
     try:

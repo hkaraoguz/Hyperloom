@@ -9,6 +9,7 @@ import json
 import logging
 import re
 import shlex
+from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import Any
 
@@ -16,7 +17,8 @@ from hyperloom_common.coerce import optional_positive_int
 from inference_suite import argv as _argv
 from inference_suite.contracts import RunnerOwned
 from hyperloom.common.failure_signature import SERVE_FLAG
-from hyperloom.inference_optimizer.framework_registry import server_args_env_name
+from inference_suite.frameworks import Framework, framework_facts
+from hyperloom.inference_optimizer.framework_registry import launcher_context_flag, server_args_env_name
 
 
 log = logging.getLogger(__name__)
@@ -118,9 +120,14 @@ def removals_absent_from_args(server_args: str | None, remove_args: Any) -> list
 _BENCHMARK_HARNESS_FLAG_DENYLIST: tuple[str, ...] = ("--no-enable-prefix-caching",)
 
 
-def strip_benchmark_harness_flags(server_args: str | None) -> str:
-    """Drop every :data:`_BENCHMARK_HARNESS_FLAG_DENYLIST` entry from ``server_args``."""
-    return _argv.remove_server_args(server_args, _BENCHMARK_HARNESS_FLAG_DENYLIST)
+def strip_benchmark_harness_flags(server_args: str | None, pinned: Sequence[str] = ()) -> str:
+    """Drop every :data:`_BENCHMARK_HARNESS_FLAG_DENYLIST` entry from ``server_args``, but one that a flag of ``pinned``
+    (the session's pinned argv) names or negates: the pin decides that flag on every launch, so a kept launch keeps it.
+    """
+    named = {_argv.canonical_flag_name(token) for token in pinned if _argv.is_flag(token)}
+    read = named | {negation for name in named for negation in _argv.negation_names(name)}
+    stripped = [flag for flag in _BENCHMARK_HARNESS_FLAG_DENYLIST if _argv.canonical_flag_name(flag) not in read]
+    return _argv.remove_server_args(server_args, stripped)
 
 
 class HarnessFlagChangeError(ValueError):
@@ -436,6 +443,20 @@ _SGLANG_CONTEXT_LENGTH_RE = re.compile(r"--context-length(?:[=\s]|$)")
 #: ``inject_sglang_watchdog_timeout``), sized for the run they launch; a recipe that keeps them carries that run's
 #: settings into every later one.
 INJECTED_LAUNCH_FLAGS = (_SGLANG_CONTEXT_LENGTH_FLAG, _SGLANG_WATCHDOG_FLAG)
+
+
+def flags_every_round_sets(framework: Framework) -> tuple[str, ...]:
+    """The flags every round of ``framework`` launches with, whatever its args say: the runner's
+    (:meth:`~inference_suite.frameworks.FrameworkFacts.round_flags`), which no layer may set, then those the run adds
+    to a round whose args do not set them, the context flag its launcher passes ``$MAX_MODEL_LEN`` to and, on sglang,
+    :data:`INJECTED_LAUNCH_FLAGS`.
+
+    A flag the run adds only for some models, or only to a profiled round, is not one of them.
+    """
+    launcher = launcher_context_flag(framework)
+    injected = INJECTED_LAUNCH_FLAGS if framework is Framework.SGLANG else ()
+    return (*framework_facts(framework).round_flags(), *((launcher,) if launcher else ()), *injected)
+
 
 _SGLANG_ATTN_BACKEND_FLAG = "--attention-backend"
 

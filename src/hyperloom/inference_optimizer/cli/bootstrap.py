@@ -37,6 +37,7 @@ from hyperloom.common.workload_defaults import (
 )
 from ..session.paths import _SESSION_SKELETON
 from ..framework_paths import resolve_session_framework_root
+from ..pinned_change import ServerPins
 from ..session.base_launch import shared_state_fields
 from .base_launch import resolve_base_launch
 from .executors import _build_specialist_executor, _register_executors
@@ -55,19 +56,6 @@ log = logging.getLogger(__name__)
 _AGENTX_MODE = "agentx"
 _SYNTHETIC_MODE = "synthetic"
 _RESEARCH_SCOUT_INTERVAL = 3
-
-
-def warn_without_target_gpu(args: argparse.Namespace) -> None:
-    """Say on stderr that no target GPU was given, so the target analysis writes only its marker file."""
-    if (getattr(args, "compare_against_gpu", None) or "").strip():
-        return
-    print(
-        "[target_analysis] no --compare-against-gpu set; will write a "
-        "marker JSON at $SESSION_DIR/target_analysis/target_baseline.json "
-        "(reason=no_target_gpu_configured) — set --compare-against-gpu "
-        "to fetch real InferenceX reference data.",
-        file=sys.stderr,
-    )
 
 
 def parse_operator_extra_env(args: argparse.Namespace) -> dict[str, str]:
@@ -606,7 +594,6 @@ def _install_executors(
         )
     _register_executors(
         coordinator,
-        compare_against_gpu=getattr(args, "compare_against_gpu", None),
         session_dir=session_dir,
         specialist_executor=specialist_executor,
         native=_start_native_builds(coordinator, session_dir),
@@ -629,11 +616,13 @@ def _start_native_builds(coordinator: Coordinator, session_dir: Path) -> Candida
 
 @dataclass(frozen=True)
 class SettledLaunch:
-    """What a fresh launch settled before seeding: the partition verdict, the GPU power record and the base launch."""
+    """What a fresh launch settled before seeding: the partition verdict, the GPU power record, the base launch and
+    the pinned server flags."""
 
     compute_partition: dict[str, Any]
     gpu_power_settings: dict[str, Any]
     base: BaseLaunch | None
+    pins: ServerPins = ServerPins()
 
 
 def _plateau_overrides_from_args(args: argparse.Namespace) -> dict[str, Any]:
@@ -727,7 +716,6 @@ def _phase_toggle_fields(args: argparse.Namespace) -> dict[str, Any]:
             1, int(getattr(args, "research_scout_interval", _RESEARCH_SCOUT_INTERVAL) or _RESEARCH_SCOUT_INTERVAL)
         ),
         "static_recon_enabled": bool(getattr(args, "static_recon", True)),
-        "target_advisory_enabled": bool(getattr(args, "target_advisory", True)),
         "recipe_sediment_enabled": bool(getattr(args, "recipe_sediment", True)),
     }
 
@@ -797,6 +785,8 @@ def _seed_shared_state(
         # rather than from argv.
         operator_server_args=str(getattr(args, "server_args", "") or "").strip(),
         operator_extra_env=parse_operator_extra_env(args),
+        operator_pinned_args=settled.pins.served_text,
+        operator_pinned_unset=settled.pins.unset_text,
         **_custom_specialist_fields(args),
         bypass_scripts_dir=os.environ.get("HYPERLOOM_BYPASS_SCRIPTS_DIR", "").strip(),
         framework_repo_path=resolve_session_framework_root(),

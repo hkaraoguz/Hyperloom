@@ -19,7 +19,7 @@ from hyperloom.common.env_safety import holds_credentials, operator_extra_env
 from hyperloom_common.io import WriteOptions
 
 #: The fields of ``state.json`` that keep the operator's launch pins in plaintext.
-OPERATOR_PINS = ("operator_extra_env", "operator_server_args")
+OPERATOR_PINS = ("operator_extra_env", "operator_server_args", "operator_pinned_args")
 #: Where a run exports the operator's ``--server-args`` (the pins of ``--extra-env`` are exported by name and as a blob).
 SERVER_ARGS_ENV = "INFERENCE_OPTIMIZER_SERVER_ARGS"
 

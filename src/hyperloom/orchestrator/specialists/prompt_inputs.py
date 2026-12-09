@@ -25,8 +25,6 @@ class SpecialistPromptInputs:
     allocated_gpu_ids: tuple[int, ...] = ()
     tp: int = 0
     arch_notes: str = ""
-    # Advisory competitor target gap block; direction hint only.
-    target_gap_notes: str = ""
     # Already-proven warm-recipe optimizations the research scout should skip.
     already_proven: list[dict[str, str]] = field(default_factory=list)
     # Advisory research-hint block.
@@ -49,6 +47,10 @@ class SpecialistPromptInputs:
     agentx_corpus_shape: dict[str, Any] = field(default_factory=dict)
     agentx_grading: dict[str, Any] = field(default_factory=dict)
     agentx_backend: str = ""
+    # ``SharedState.operator_pinned_args``: the pinned server flags with values, as one argv string; "" => none.
+    operator_pinned_args: str = ""
+    # ``SharedState.operator_pinned_unset``: the flags pinned unset, separated by spaces; "" => none.
+    operator_pinned_unset: str = ""
 
     # Gap statement
     gap_canonical_id: str = ""

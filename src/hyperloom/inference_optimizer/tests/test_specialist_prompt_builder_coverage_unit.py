@@ -5,6 +5,8 @@
 
 from __future__ import annotations
 
+from dataclasses import replace
+
 import pytest
 
 from hyperloom.common.failure_signature import classify_failure
@@ -39,7 +41,6 @@ def test_build_for_each_domain_and_framework(domain_key, framework):
             osl=512,
             max_model_len=8192,
             arch_notes="MoE 8x7B",
-            target_gap_notes="competitor at 2x",
             gap_canonical_id="gap.x",
             gap_layer="kernel_agent",
             gap_symptom="slow",
@@ -66,7 +67,6 @@ def _rich_inputs(**overrides):
         osl=512,
         max_model_len=8192,
         arch_notes="MoE",
-        target_gap_notes="target gap note",
         gap_canonical_id="gap.x",
         gap_layer="kernel_agent",
         gap_symptom="slow decode",
@@ -132,6 +132,24 @@ def test_build_rich_user_prompt_sections():
     assert "mcp__pr_monitor__" in user_p
     assert "/src/vllm" in user_p
     assert "NOTES FROM ORCHESTRATION" in user_p
+
+
+def test_the_mandate_names_pinned_server_flags_for_an_agent_that_proposes_server_args():
+    pins = "--max-model-len 131072 --enable-prefix-caching"
+    unpinned = build_specialist_prompts(_rich_inputs())[1]
+    _, user_p = build_specialist_prompts(_rich_inputs(operator_pinned_args=pins))
+    assert f"- operator_pinned_args: {pins}" in user_p
+    assert "must not change, remove, negate or replace them away" in user_p
+    assert user_p.index("operator_pinned_args") < user_p.index("Judged by:")
+    assert "pinned" not in unpinned
+    _, unset_p = build_specialist_prompts(_rich_inputs(operator_pinned_unset="--max-num-seqs"))
+    assert "- operator_pinned_unset: --max-num-seqs" in unset_p
+    assert "operator_pinned_args" not in unset_p
+
+    discovery = _rich_inputs(domain=get_domain("candidate_discovery_specialist"))
+    assert build_specialist_prompts(replace(discovery, operator_pinned_args=pins)) == build_specialist_prompts(
+        discovery
+    )
 
 
 def test_pr_monitor_unavailable():

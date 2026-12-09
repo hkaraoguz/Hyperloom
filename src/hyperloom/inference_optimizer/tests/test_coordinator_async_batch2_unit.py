@@ -1446,6 +1446,52 @@ async def test_resume_replay_carries_what_the_keep_recorded_about_its_patch(coor
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("applied", "warning"),
+    [
+        ("--max-num-seqs 512", None),
+        (
+            "--max-model-len 4096",
+            (
+                "replayed_keep_breaks_pin",
+                "pinned_arg_changed: --max-model-len 131072 is pinned; the change sets --max-model-len 4096",
+            ),
+        ),
+        ("8 --max-num-seqs 512", ("replayed_keep_unreadable", "a launch's args must start with a flag, got '8'")),
+    ],
+    ids=["clean", "breaks-pin", "unreadable"],
+)
+async def test_resume_replays_an_integrate_keep_only_when_it_holds_this_legs_pins(
+    coord: Coordinator, applied: str, warning: tuple[str, str] | None
+) -> None:
+    """The KEEP was decided under the previous leg's pins; every round would start from it, so one breaking a pin of
+    this leg would have each of them refused, and one whose args no pin can be read from is not kept either."""
+    coord.shared_state.framework = "vllm"
+    coord.shared_state.operator_pinned_args = "--max-model-len 131072"
+    await _accepted_integrate(
+        coord,
+        "ti-pinned",
+        {
+            "status": "kept",
+            "specialist_task_id": "spec-pinned",
+            "output_throughput": 123.0,
+            "extra_server_args_applied": applied,
+        },
+    )
+
+    report = await coord.writeback._resume_consistency_pass()
+
+    stacked = [row["variant_name"] for row in coord.shared_state.optimization_stack]
+    refusals = [
+        (w["kind"], w["variant"], w["reason"])
+        for w in report["warnings"]
+        if isinstance(w, dict) and w["kind"].startswith("replayed_keep_")
+    ]
+    assert ("spec-pinned" in stacked) is (warning is None)
+    assert refusals == ([] if warning is None else [(warning[0], "spec-pinned", warning[1])])
+
+
+@pytest.mark.asyncio
 async def test_resume_consistency_replays_pending_integrate_keep(coord: Coordinator) -> None:
     task = await _accepted_integrate(
         coord, "ti-pending", {"status": "kept", "specialist_task_id": "spec-pending", "output_throughput": 125.0}
@@ -1873,6 +1919,8 @@ async def test_warm_specialist_params_rich_context(coord: Coordinator, monkeypat
     state.stack_fingerprint_meta = {"sglang": "0.4.1"}
     state.model_name = "llama"
     state.gpu_type = "mi300x"
+    state.operator_pinned_args = "--max-model-len 131072"
+    state.operator_pinned_unset = "--max-num-seqs"
     state.last_trace_analyze = {
         "has_analysis_md": True,
         "analysis_md_path": "/tmp/a.md",
@@ -1889,8 +1937,7 @@ async def test_warm_specialist_params_rich_context(coord: Coordinator, monkeypat
             "attempts": [{"r": 1}],
         },
     )
-    monkeypatch.setattr(coord.conversation, "target_gap_advisory_block", lambda: "GAP-NOTES")
-    from hyperloom.inference_optimizer.baseline_comparison import research_hints as rh
+    from hyperloom.inference_optimizer.session import research_hints as rh
 
     monkeypatch.setattr(rh, "summarise_for_prompt", lambda sd: "HINTS-TEXT")
     from hyperloom.orchestrator.state._shared_state import render as render_mod
@@ -1904,12 +1951,13 @@ async def test_warm_specialist_params_rich_context(coord: Coordinator, monkeypat
     params: dict = {"domain": "kernel_agent", "gap_canonical_id": "g1"}
     await coord.specialist_dispatch.warm_specialist_params(params)
     assert params["framework_version"] == "0.4.1"
-    assert params["target_gap_notes"] == "GAP-NOTES"
     assert params["research_hints"] == "HINTS-TEXT"
     assert params["arch_notes"] == "ARCH-NOTES"
     assert params["framework_source_roots"] == ["/src/root"]
     assert params["session_framework_tree"] == "/src/root/vllm/"
     assert params["gap_symptom"] == "mem bound"
+    assert params["operator_pinned_args"] == "--max-model-len 131072"
+    assert params["operator_pinned_unset"] == "--max-num-seqs"
     assert "roofline_evidence" in params
 
 
@@ -2118,7 +2166,7 @@ async def test_record_specialist_result_logs_proposals_whose_env_files_are_missi
 @pytest.mark.asyncio
 async def test_record_specialist_result_harvests_findings(coord: Coordinator) -> None:
     """Findings are harvested from any domain that reports them, not just the scout."""
-    from hyperloom.inference_optimizer.baseline_comparison import research_hints
+    from hyperloom.inference_optimizer.session import research_hints
 
     task = _ptask("rec-spec-2", "specialist")
     await coord.specialist_dispatch.record_specialist_result(

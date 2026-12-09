@@ -153,6 +153,160 @@ recorded under `stripped`, because the runner sets them every round.
 `$SESSION_DIR/current_setting.sh` re-feeds as a launch file unless it carries
 launch controls (an overlay, unset envs, removed args or replaced args).
 
+## Pin server flags
+
+The optimizer may change any server flag of the base or of `--server-args`,
+including `--max-model-len`, when it finds a faster launch. To keep a flag at
+your value for the whole session, pin it:
+
+```bash
+hyperloom optimize --model /models/Qwen3-8B --framework vllm \
+  --server-args "--max-model-len 131072 --max-num-seqs 256" \
+  --pin-server-args max-model-len,max-num-seqs
+```
+
+`--pin-server-args` takes comma-separated flag names. Each pinned flag keeps
+the value you gave it: `--server-args` first, then the `--reference-script`
+launch, then, for `max-model-len` on vLLM and ATOM, an explicit
+`--max-model-len` / `$MAX_MODEL_LEN`. `max-model-len` names the framework's
+context flag, so on SGLang it pins `--context-length`, which must then be set in
+`--server-args` or the reference script: the optimizer derives SGLang's context
+itself otherwise. Any spelling of the context flag counts as that flag: on
+llama.cpp, `-c 8192` in `--server-args` pins `--ctx-size 8192` (`-C`, a CPU
+mask, is not it), and a later `-c` with another value breaks the pin. A
+one-letter flag is pinned by its long name (`ctx-size`, or `max-model-len`):
+a name cannot carry the case that tells `-c` from `-C`, so `--pin-server-args c`
+exits 2. Pinning a flag that `--server-args`, or the reference script it is
+read from, gives more than once in any of its spellings exits 2: a server may
+apply every copy of such an option, which one pinned value cannot hold, so give
+it once. Two names of one option (`max-model-len,ctx-size` on llama.cpp,
+`tp,tensor-parallel-size` on vLLM) exit 2 too: pin it once. `--max-model-len`
+on its own pins nothing.
+
+A pinned flag none of these set is pinned unset: no round may set it, so the
+server keeps choosing it, as vLLM chooses `--max-num-seqs` for each GPU. The
+start of the run names such flags on a line of their own:
+
+```bash
+hyperloom optimize --model /models/Qwen3-8B --framework vllm \
+  --server-args "--max-model-len 131072" \
+  --pin-server-args max-model-len,max-num-seqs
+#   pinned server args : --max-model-len 131072
+#   pinned unset       : --max-num-seqs
+```
+
+A flag every round launches with cannot be pinned unset, and exits 2: the
+runner's own flags (the model, the address, the served name and SGLang's
+`--enable-metrics`, which it sets on a round that reads the server's metrics),
+which no layer may set, and the flags the run adds to every
+round that does not set them, the context flag on vLLM and ATOM and SGLang's
+`--context-length` and `--watchdog-timeout`, which you pin by giving them a
+value. So does a key of a flag's JSON object (`compilation-config.mode`), which
+the object sets too; a flag that `--server-args` sets under another name, an
+alias (`-np` for llama.cpp's `--parallel`), a negation or an abbreviation; and a
+flag the session's base launch sets under any name, its own included when the
+base comes from a recipe. The error says what to pin instead: the negation by
+its own name (`no-enable-prefix-caching`), or the flag spelled as itself in
+`--server-args`; when the flag that sets it only starts its name, the error says
+it was read as an abbreviation (below).
+
+A flag the run adds only to some rounds is not checked at the start: the
+workarounds it adds for particular models (`--attention-backend`,
+`--hf-overrides`, vLLM's `--block-size`) and the `--profiler-config.*` keys of a
+profiled round. Pinning such a flag unset has every round that adds it refused
+with `pinned_arg_changed` naming the layer that sets it.
+
+A refusal of a pin comes once the session directory exists: a fresh run
+leaves it behind with its lock file and `base_launch.json`, and no manifest or
+`state.json`.
+
+Every round whose server would run a pinned flag at another value, or without
+it, or would set a flag pinned unset, is refused before the server starts, with
+`failed_step` `pinned_arg_changed` naming the flag and the layer that changed
+it (`--max-num-seqs is pinned unset; the user layer sets --max-num-seqs 64`);
+the candidate counts as failed and is never kept. A flag pinned unset is
+set by any group that may set it, whatever it carries: any of its spellings, a
+negation of a switch, a `--flag.<key>` flag and an abbreviation; a change that
+removes it keeps it unset. Values are compared as written,
+so `128k` and `131072` differ. If the base launch from a recipe sets the flag
+to another value, the baseline is refused the same way: set the value in
+`--server-args`, or pass the launch as `--reference-script`. Every round starts
+from the launch the session kept, so a change is checked before it is kept, as
+the launch it leaves; a pinned flag stays in that launch even when it is one the
+optimizer otherwise drops from a kept recipe, such as `--no-enable-prefix-caching`.
+A change whose kept launch does not serve a pinned flag at your value is not
+kept, with a warning naming the flag. A GEAK change is graded only on the
+rebench round that measured it, a Hyperloom round composed under the pins, so
+one that breaks a pin is refused there and never promoted. Breaking a pin is a
+launch that sets the flag to another value, removes it, or replaces the launch
+with args that do not restate it, or a launch that sets a flag pinned unset.
+A launch that sets the framework's
+`EXTRA_*_ARGS` variable is read as the args it carries less the flags the
+change removes, and one that unsets it as a launch with no args. A change that
+removes a pinned flag and sets it again at your value keeps the pin. On vLLM and ATOM the launcher passes
+`--max-model-len $MAX_MODEL_LEN` when the args name no context flag, so there a
+replaced launch without the flag keeps a pinned context only
+when the context length it runs with is the pinned one, and a launch that sets
+`MAX_MODEL_LEN` to another value, or unsets it, breaks that pin, unless it
+replaces the launch with args that name the context flag, which the server
+runs instead. The launch
+line of `current_setting.sh`, the script the session exports, serves every
+pinned flag at your value, also when the kept record holds only the optimizer's
+change. It replays the launch the current best was measured with, which never
+sets a flag pinned unset: a keep that would is refused, and so is a resume that
+pins a flag that launch sets (below), so the script has nothing to add for one.
+
+Pins govern only the servers a Hyperloom round starts. They do not reach:
+
+- servers a GPU specialist starts on its own cards, its `rebench` helper
+  included: the specialist's environment does not name the session, whose
+  state the pins are read from;
+- the servers GEAK's own search starts: they run GEAK's flags, not yours, so
+  GEAK can arrive at a change at another value of a pinned flag. The rebench
+  round that decides its promotion holds the pins, as above;
+- the serving smoke of KernelForge's fusion lane, which builds its own launch;
+- your own server in a client-only session (`BENCHMARK_BASE_URL`): Hyperloom
+  starts no server there, so the flags it runs are whatever you started it with.
+
+Where the rule cannot tell, it refuses. A pin can therefore refuse a launch
+that would have served your value:
+
+- a value is compared as text, so `--max-model-len 04096` or
+  `--gpu-memory-utilization 0.90` breaks a pin on `4096` or `0.9`;
+- a long flag that is the start of a pinned flag's name is read as its
+  abbreviation, so vLLM's `--tokenizer` breaks a pin on `--tokenizer-mode`, and
+  SGLang's `--disable-cuda-graph` sets an unset `--disable-cuda-graph-padding`;
+  the runner's flags and the context flag's spellings are never read this way;
+- each kept step is read on its own, so a keep or a resume is refused when one
+  step breaks a pin that a later step restores;
+- on vLLM and ATOM, a replaced launch without the context flag runs at the
+  context length the session recorded; when it recorded none, a pinned
+  context length counts as changed.
+
+The pins are recorded in `state.json` and kept by `--resume-from`. Passing
+`--pin-server-args` on a resume pins anew from that leg's values. A resume runs
+at the session's recorded context length, so on vLLM and ATOM it pins that
+length when the resume restates it (`--max-model-len` or
+`--extra-env MAX_MODEL_LEN=...` at the recorded value; another value exits 2),
+when the session's `--extra-env` set it, or when the session already pinned it;
+a length the run derived is not pinned. A resume that keeps the recorded pins exits 2 when its
+`--server-args` or reference script set a pinned flag to another value or no
+longer set it, or when its `--server-args` or the session's base set a flag
+pinned unset. Every round starts from the kept launch, so a pinned resume also
+exits 2, naming the step, when a step the session already kept breaks a pin by
+the rule above. It exits 2 as well when the launch the session's current best
+was measured with breaks a pin, read as a launch that replaces the session's:
+a re-pin at another value than that launch ran, or of a flag it set as unset,
+would compare every round with, and export, a launch that was never measured
+under the pin. Re-pin without that flag, or start a new session. A current best
+an AgentX round measured is not checked: the round's launch is in its AgentX
+overrides, which the measurement's record of server args does not hold. A KEEP the
+resume replays from the previous run that breaks a pin the same way is not
+kept, and neither is one whose args start with a value, which no pin can be
+read from; the resume carries on and warns of either. A pinned resume reads the session's frozen `base_launch.json` and exits 2
+when it no longer matches this install (an InferenceX pin moved, for one); a
+resume without pins does not read it for pins.
+
 ---
 
 ## Output and artifacts
@@ -222,7 +376,6 @@ base's, and copy its `point.source_concs` and `point.source_launches` into the
 base. A base so backfilled is read only by a Hyperloom that knows those fields. MLPerf sessions are skipped, and so are a
 session whose server is built from its checkout (`checkout_built_server`) and one
 whose retained overlay cannot load (`optimized_overlay_unavailable`).
-The session package is rebuilt after the sweep so it carries the report.
 
 The latency columns follow InferenceX's own reports: for an AgentX workload its
 client computes `itl` and `tpot` from the same per-request inter-token latency
