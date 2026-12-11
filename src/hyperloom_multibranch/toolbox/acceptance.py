@@ -17,7 +17,8 @@ from __future__ import annotations
 
 import asyncio
 from collections.abc import Callable, Collection, Iterable
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
+from functools import partial
 from typing import Protocol
 
 from hyperloom.common.outside_facts import TUNABLEOP_ENABLED_ENV, TUNABLEOP_TABLE_ENV, TUNABLEOP_TUNING_ENV
@@ -25,6 +26,7 @@ from hyperloom.contracts.measurement import Purpose, TestKind, TestRequest
 from hyperloom.contracts.recipe import LaunchConfig, Recipe, RecipeDelta, RecipeError, apply, diff
 from hyperloom.common.outside_facts import AITER_META_WHEEL_DIR
 from hyperloom.common.benchmark_config import read_benchmark_point
+from hyperloom.launch.session_base import ServerBase
 from hyperloom.measure.compile import BaseImageMismatchError, BlobStore, CompiledEnvironment
 from hyperloom.measure.eval_context import EvalContextError
 from hyperloom.measure.points import AcceptedMeasurement, ProfileUnsupported
@@ -32,7 +34,9 @@ from hyperloom.measure.fake_gain import (
     GOLDEN_ACCEPTANCE_REFUSAL,
     GoldenLookup,
     CONTEXT_COPY_REFUSAL,
+    HARNESS_FLAG_CHANGED,
     SPECULATIVE_DECODING_PINNED,
+    harness_flag_refusal,
     launch_golden_acceptance_refusal,
     launch_context_copy_refusal,
     pinned_speculative_refusal,
@@ -314,6 +318,9 @@ class AcceptanceSetup:
     on over a parent without one is refused unless it forces that acceptance, since a synthetic benchmark's
     repetition loops grade a measured one far above what real prompts reach. ``None`` (an AgentX session's, or one
     that sends a prompt dataset) refuses none.
+
+    ``served_base`` is the server half of the session's frozen base launch, which every test's point is rendered over;
+    a candidate's benchmark-harness flags are compared with its parent's as each runs over it.
     """
 
     repo: ExperimentRepo
@@ -326,6 +333,7 @@ class AcceptanceSetup:
     aiter_builds_missing: str | None = None
     checkpoint: CheckpointReferences | None = None
     golden: GoldenLookup | None = None
+    served_base: ServerBase = field(default_factory=ServerBase)
 
 
 @dataclass(frozen=True)
@@ -360,6 +368,7 @@ class Acceptance:
         self._aiter_builds_missing = setup.aiter_builds_missing
         self._checkpoint = setup.checkpoint
         self._golden = setup.golden
+        self._served_base = setup.served_base
         self._root: tuple[str, LaunchConfig] | None = None
 
     def with_required_accuracy(self, request: TestRequest) -> TestRequest:
@@ -529,10 +538,14 @@ class Acceptance:
         """Refuse a candidate whose gain main refuses as fake: its launch is compared with its parent's.
 
         Either workload pins speculative decoding as main does (#1885): a draft whose acceptance length the parent
-        simulates stays as the parent sets it, and a draft the parent verifies keeps its measured acceptance.
-        InferenceX runs a synthetic benchmark, where a context-copy draft is refused as well (#1904).
+        simulates stays as the parent sets it, and a draft the parent verifies keeps its measured acceptance. Either
+        also keeps its parent's benchmark harness (#2805), read over the session's base. InferenceX runs a synthetic
+        benchmark, where a context-copy draft is refused as well (#1904).
         """
-        refusals = ((pinned_speculative_refusal, SPECULATIVE_DECODING_PINNED),)
+        refusals = (
+            (pinned_speculative_refusal, SPECULATIVE_DECODING_PINNED),
+            (partial(harness_flag_refusal, self._served_base), HARNESS_FLAG_CHANGED),
+        )
         if self._workload is WorkloadKind.INFERENCEX:
             refusals = ((launch_context_copy_refusal, CONTEXT_COPY_REFUSAL), *refusals)
         for refusal, code in refusals:
